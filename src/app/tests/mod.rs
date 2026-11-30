@@ -26,6 +26,7 @@ mod input;
 #[cfg(target_os = "linux")]
 mod key_ledger;
 mod keybindings;
+mod keyboard_routes;
 mod layout;
 mod lsp;
 mod menus;
@@ -37,6 +38,8 @@ mod popups;
 mod problems;
 mod remote;
 mod review;
+#[cfg(target_os = "linux")]
+mod right_click;
 mod sarif;
 mod scm;
 mod search;
@@ -180,6 +183,12 @@ fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, mods)
 }
 
+/// Whether side-bar `view` has the keyboard: the side bar has focus and
+/// shows it, which is what the side bar draws the view's focus from.
+fn side_view_has_keys(app: &App, view: SidebarView) -> bool {
+    app.focus == Pane::Tree && app.sidebar_view == view
+}
+
 /// A key check of the key router.
 #[cfg(not(target_os = "macos"))]
 type KeyPredicate = fn(KeyEvent) -> bool;
@@ -303,6 +312,7 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_peek_definition_key,
         is_go_to_references_key,
         is_run_to_cursor_key,
+        is_show_context_menu_key,
         is_peek_references_key,
         is_go_to_declaration_key,
         is_go_to_type_definition_key,
@@ -378,6 +388,30 @@ fn await_terminal_probe(app: &mut App, probe: &str) {
         budget.as_millis() / base.as_millis().max(1),
         app.terminal().visible_text()
     );
+}
+
+/// `text` with every word that reads as a commit id (7 to 40 lowercase hex
+/// digits, letters among them or not) as `<id>`: a commit's id changes with
+/// the clock. Only the Linux-only ledgers use it.
+#[cfg(target_os = "linux")]
+fn no_commit_ids(text: &str) -> String {
+    let id = |w: &str| {
+        (7..=40).contains(&w.len())
+            && w.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in text.chars().map(Some).chain([None]) {
+        if let Some(c) = c.filter(char::is_ascii_alphanumeric) {
+            word.push(c);
+            continue;
+        }
+        out.push_str(if id(&word) { "<id>" } else { &word });
+        word.clear();
+        out.extend(c);
+    }
+    out
 }
 
 /// Display label of a menu entry ("---" for a divider) — test helper for the
@@ -1241,13 +1275,12 @@ fn override_cache_dir(dir: PathBuf) -> CacheDirOverride {
     CacheDirOverride
 }
 
-/// Drop a fake `bin/python` shim in `dir/.venv/bin/python` so the venv
-/// detector finds an executable file. Returns the full path to the shim
-/// for assertions.
+/// Drop a fake venv interpreter shim (`Scripts\python.exe` on Windows,
+/// `bin/python` on Unix) so the venv detector finds an executable file.
+/// Returns the full path to the shim for assertions.
 fn make_venv(dir: &Path, venv_name: &str) -> PathBuf {
-    let bin = dir.join(venv_name).join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let py = bin.join("python");
+    let py = crate::platform::env::venv_python_path(&dir.join(venv_name));
+    std::fs::create_dir_all(py.parent().unwrap()).unwrap();
     std::fs::write(&py, b"#!/bin/sh\nexit 0\n").unwrap();
     #[cfg(unix)]
     {
@@ -1785,6 +1818,30 @@ fn wheel(app: &mut App, kind: crossterm::event::MouseEventKind, col: u16, row: u
     app.handle_mouse(mouse(kind, col, row));
 }
 
+/// Let the PDF previews' work that runs off the UI thread land (#2824): a
+/// page turn, the page count and a click's link read are jobs, and the tick
+/// shows what finished.
+fn settle_pdf(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        app.poll_pdf_previews();
+        let busy = app
+            .editor_layout
+            .all_groups(&app.editor)
+            .flat_map(|group| group.editors.iter())
+            .any(|ed| ed.pdf_jobs.busy() || ed.pdf_jobs.waiting_click.is_some());
+        if !busy {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the PDF work must land; status: {}",
+            app.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn require_pdf_backend() -> bool {
     if crate::pdf::detect_backend().is_some() {
         return true;
@@ -1804,12 +1861,12 @@ fn click_open_in_explorer(app: &mut App, name: &str) {
         width: 32,
         height: 20,
     };
-    app.tree.last_inner = Rect {
+    app.tree.pretend_drawn(Rect {
         x: 5,
         y: 1,
         width: 30,
         height: 18,
-    };
+    });
     app.focus_pane(Pane::Tree);
     let idx = app
         .tree

@@ -312,6 +312,39 @@ impl App {
                 self.split_editor_dir(editor_layout::SplitDir::Vertical, false);
                 true
             }
+            // Cmd+K Shift+arrow: move the active tab into the group on that
+            // side, or into a new group there (View: Move Editor into Left
+            // Group and its siblings, #871). VS Code binds none of the four;
+            // its Cmd+K Shift+Cmd+← / → (move the tab within its group) keep
+            // the Cmd, so they stay free. Before the Cmd+K → arm, which
+            // ignores Shift.
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
+                if shifted && plain && !cmd_held =>
+            {
+                self.move_active_editor(match key.code {
+                    KeyCode::Left => editor_layout::Dir::Left,
+                    KeyCode::Right => editor_layout::Dir::Right,
+                    KeyCode::Up => editor_layout::Dir::Up,
+                    _ => editor_layout::Dir::Down,
+                });
+                true
+            }
+            // Cmd+K Opt+arrow: split the editor toward that side, as
+            // Cmd+Opt+arrow focuses the group there (#871): Opt+↓ and Opt+←
+            // are View: Split Editor Down / Left, Opt+↑ and Opt+→ the same
+            // as Split Up and Split Right. Cmd may still be held from the
+            // leader.
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down if !plain && !shifted => {
+                match key.code {
+                    KeyCode::Up => self.split_editor_dir(editor_layout::SplitDir::Vertical, false),
+                    KeyCode::Down => self.split_editor_dir(editor_layout::SplitDir::Vertical, true),
+                    KeyCode::Left => {
+                        self.split_editor_dir(editor_layout::SplitDir::Horizontal, false)
+                    }
+                    _ => self.split_editor(),
+                }
+                true
+            }
             // Cmd+K →: close the editors to the right of the active tab.
             KeyCode::Right if plain => {
                 self.close_tabs_to_right(self.editor.active_index());
@@ -374,11 +407,7 @@ impl App {
             }
             // Cmd+K E: reveal the active file in the Explorer tree.
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'e') => {
-                if let Some(path) = self.editor.path.clone() {
-                    self.reveal_in_explorer(path);
-                } else {
-                    self.status = String::from("Reveal in Explorer View: no active file");
-                }
+                self.reveal_active_file_in_explorer();
                 true
             }
             // Cmd+K Shift+H: outgoing calls (what does this call?). Must
@@ -490,6 +519,12 @@ impl App {
                     self.show_terminal = true;
                 }
                 self.begin_rename_terminal(self.active_terminal);
+                true
+            }
+            // Cmd+K Shift+M: View: Toggle Minimap Side (#871), the strip to
+            // the editor's other edge. Before the case-insensitive M arm.
+            KeyCode::Char(c) if shifted && plain && !cmd_held && c.eq_ignore_ascii_case(&'m') => {
+                self.toggle_minimap_side();
                 true
             }
             // Cmd+K M: maximize the active terminal pane / restore the even
@@ -654,6 +689,7 @@ impl App {
     /// built-in defaults call their app methods directly, so a command-level
     /// recorder would miss most of what a user does.
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
+        let _turn = crate::proc::UiTurn::enter();
         let key = if self.legacy_ctrl_punct {
             legacy_ctrl_punct(key)
         } else {
@@ -1267,6 +1303,13 @@ impl App {
         }
         if is_run_to_cursor_key(key) && !terminal_owns_fkeys {
             self.debug_run_to_cursor();
+            return Ok(());
+        }
+        // Show Context Menu (#2739), checked before the F10 step-over below,
+        // which took Shift+F10 too. Modified, so even a focused shell's app
+        // does not get it, as in VS Code's terminal.
+        if is_show_context_menu_key(key) {
+            self.show_context_menu();
             return Ok(());
         }
         if matches!(key.code, KeyCode::F(10)) && !terminal_owns_fkeys {
@@ -3270,6 +3313,19 @@ pub(super) fn is_go_to_references_key(key: KeyEvent) -> bool {
         && key.modifiers.contains(KeyModifiers::SHIFT)
         && !key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::SUPER)
+}
+
+/// Show Context Menu (#2739): `Shift+F10`, or the Menu key a terminal reports
+/// on the modern keyboard protocol, opens the right-click menu of what has
+/// the keys, as in VS Code. Shift+F10 was Step Over, which bare F10 still is.
+pub(super) fn is_show_context_menu_key(key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::F(10) => key.modifiers == KeyModifiers::SHIFT,
+        KeyCode::Menu => !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER),
+        _ => false,
+    }
 }
 
 /// Debug: Run to Cursor, `Ctrl+F10` (#611), Visual Studio's binding. Checked

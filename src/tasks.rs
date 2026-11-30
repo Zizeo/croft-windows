@@ -639,7 +639,7 @@ fn tsconfig_tasks(root: &Path) -> Vec<Task> {
     names.sort();
     let tsc = if cfg!(windows) && root.join("node_modules/.bin/tsc.cmd").is_file() {
         "node_modules/.bin/tsc.cmd"
-    } else if root.join("node_modules/.bin/tsc").is_file() {
+    } else if crate::proc::find::runnable(&root.join("node_modules/.bin/tsc")) {
         "node_modules/.bin/tsc"
     } else if root.join("node_modules/.bin/tsc.cmd").is_file() {
         "node_modules/.bin/tsc.cmd"
@@ -1547,10 +1547,7 @@ fn cmake_condition_holds(c: &serde_json::Value, preset_name: &str) -> bool {
 }
 
 fn pyproject_tasks(root: &Path) -> Vec<Task> {
-    let on_path = |tool: &str| {
-        std::env::var_os("PATH")
-            .is_some_and(|paths| std::env::split_paths(&paths).any(|p| p.join(tool).is_file()))
-    };
+    let on_path = |tool: &str| crate::proc::find::on_path(tool).is_some();
     pyproject_tasks_on(root, &on_path)
 }
 
@@ -1570,9 +1567,13 @@ fn pyproject_tasks_on(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<Task> 
     };
     let table = text.parse::<toml::Table>().unwrap_or_default();
     let tool = |name: &str| table.get("tool").and_then(|t| t.get(name));
-    let venv = [".venv", "venv"]
-        .into_iter()
-        .find(|v| root.join(v).join("bin/python").is_file());
+    let venv = crate::python_env::VENV_NAMES.into_iter().find_map(|v| {
+        if cfg!(windows) && crate::proc::find::runnable(&root.join(v).join("Scripts/python.exe")) {
+            return Some((format!("{v}/Scripts/"), format!("{v}/Scripts/python.exe")));
+        }
+        crate::proc::find::runnable(&root.join(v).join("bin/python"))
+            .then(|| (format!("{v}/bin/"), format!("{v}/bin/python")))
+    });
     // (prefix for a script, the pytest command)
     let uv_on_path = on_path("uv");
     let uv_runs = root.join("uv.lock").exists() && uv_on_path;
@@ -1592,11 +1593,8 @@ fn pyproject_tasks_on(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<Task> 
         )
     } else if pdm_runs {
         (String::from("pdm run "), String::from("pdm run pytest"))
-    } else if let Some(venv) = venv {
-        (
-            format!("{venv}/bin/"),
-            format!("{venv}/bin/python -m pytest"),
-        )
+    } else if let Some((venv_prefix, venv_py)) = venv {
+        (venv_prefix, format!("{venv_py} -m pytest"))
     } else if uv_on_path {
         (String::from("uv run "), String::from("uv run pytest"))
     } else {
@@ -1681,6 +1679,18 @@ fn dedup(tasks: Vec<Task>) -> Vec<Task> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// A project venv's `bin/python`, runnable as a real one is.
+    fn venv_python(root: &Path) {
+        let python = crate::platform::env::venv_python_path(&root.join(".venv"));
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
 
     fn commands(root: &Path) -> Vec<String> {
         discover_tasks(root)
@@ -2559,11 +2569,20 @@ mod tests {
             py_commands_with(tmp.path(), &["uv"]),
             ["uv run serve", "uv run pytest"]
         );
-        std::fs::create_dir_all(tmp.path().join(".venv/bin")).unwrap();
-        std::fs::write(tmp.path().join(".venv/bin/python"), "").unwrap();
+        venv_python(tmp.path());
+        let expected_serve = if cfg!(windows) {
+            ".venv/Scripts/serve"
+        } else {
+            ".venv/bin/serve"
+        };
+        let expected_pytest = if cfg!(windows) {
+            ".venv/Scripts/python.exe -m pytest"
+        } else {
+            ".venv/bin/python -m pytest"
+        };
         assert_eq!(
             py_commands_with(tmp.path(), &[]),
-            [".venv/bin/serve", ".venv/bin/python -m pytest"]
+            [expected_serve, expected_pytest]
         );
     }
 
@@ -2572,16 +2591,22 @@ mod tests {
     /// that fail with exit 127.
     #[test]
     fn a_project_whose_tool_is_not_installed_runs_through_its_venv() {
-        let venv = |root: &Path| {
-            std::fs::create_dir_all(root.join(".venv/bin")).unwrap();
-            std::fs::write(root.join(".venv/bin/python"), "").unwrap();
+        let expected_calc = if cfg!(windows) {
+            ".venv/Scripts/calc"
+        } else {
+            ".venv/bin/calc"
+        };
+        let expected_pytest = if cfg!(windows) {
+            ".venv/Scripts/python.exe -m pytest"
+        } else {
+            ".venv/bin/python -m pytest"
         };
         let poetry = tempfile::tempdir().unwrap();
         std::fs::write(poetry.path().join("pyproject.toml"), POETRY_PYPROJECT).unwrap();
-        venv(poetry.path());
+        venv_python(poetry.path());
         assert_eq!(
             py_commands_with(poetry.path(), &["uv"]),
-            [".venv/bin/calc", ".venv/bin/python -m pytest"]
+            [expected_calc, expected_pytest]
         );
         let pdm = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2590,11 +2615,8 @@ mod tests {
         )
         .unwrap();
         std::fs::write(pdm.path().join("pdm.lock"), "").unwrap();
-        venv(pdm.path());
-        assert_eq!(
-            py_commands_with(pdm.path(), &["poetry"]),
-            [".venv/bin/python -m pytest"]
-        );
+        venv_python(pdm.path());
+        assert_eq!(py_commands_with(pdm.path(), &["poetry"]), [expected_pytest]);
         let uv = tempfile::tempdir().unwrap();
         std::fs::write(
             uv.path().join("pyproject.toml"),
@@ -2602,11 +2624,8 @@ mod tests {
         )
         .unwrap();
         std::fs::write(uv.path().join("uv.lock"), "").unwrap();
-        venv(uv.path());
-        assert_eq!(
-            py_commands(uv.path(), false),
-            [".venv/bin/python -m pytest"]
-        );
+        venv_python(uv.path());
+        assert_eq!(py_commands(uv.path(), false), [expected_pytest]);
     }
 
     /// #1296 negative: with the project's own tool installed, it still runs
@@ -2615,8 +2634,7 @@ mod tests {
     fn a_project_whose_tool_is_installed_still_uses_it() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("pyproject.toml"), POETRY_PYPROJECT).unwrap();
-        std::fs::create_dir_all(tmp.path().join(".venv/bin")).unwrap();
-        std::fs::write(tmp.path().join(".venv/bin/python"), "").unwrap();
+        venv_python(tmp.path());
         assert_eq!(
             py_commands_with(tmp.path(), &["poetry"]),
             ["poetry run calc", "poetry run pytest"]
@@ -2627,6 +2645,16 @@ mod tests {
     /// installed, the way the Testing view already runs pytest.
     #[test]
     fn a_plain_venv_project_runs_tasks_through_its_venv() {
+        let expected_calc = if cfg!(windows) {
+            ".venv/Scripts/calc"
+        } else {
+            ".venv/bin/calc"
+        };
+        let expected_pytest = if cfg!(windows) {
+            ".venv/Scripts/python.exe -m pytest"
+        } else {
+            ".venv/bin/python -m pytest"
+        };
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("pyproject.toml"),
@@ -2635,11 +2663,10 @@ mod tests {
                 .replace("tool.poetry.", "project."),
         )
         .unwrap();
-        std::fs::create_dir_all(tmp.path().join(".venv/bin")).unwrap();
-        std::fs::write(tmp.path().join(".venv/bin/python"), "").unwrap();
+        venv_python(tmp.path());
         assert_eq!(
             py_commands(tmp.path(), true),
-            [".venv/bin/calc", ".venv/bin/python -m pytest"]
+            [expected_calc, expected_pytest]
         );
     }
 
@@ -3083,15 +3110,24 @@ mod tests {
                 .command,
             "tsc -p tsconfig.app.json"
         );
-        std::fs::create_dir_all(p.join("node_modules/.bin")).unwrap();
-        std::fs::write(p.join("node_modules/.bin/tsc"), "").unwrap();
-        assert_eq!(
-            find_task(discover_tasks(p), "tsc: build - tsconfig.json")
-                .unwrap()
-                .command,
-            "node_modules/.bin/tsc -p tsconfig.json",
-            "the project's own compiler"
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(p.join("node_modules/.bin")).unwrap();
+            std::fs::write(p.join("node_modules/.bin/tsc"), "").unwrap();
+            std::fs::set_permissions(
+                p.join("node_modules/.bin/tsc"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            assert_eq!(
+                find_task(discover_tasks(p), "tsc: build - tsconfig.json")
+                    .unwrap()
+                    .command,
+                "node_modules/.bin/tsc -p tsconfig.json",
+                "the project's own compiler"
+            );
+        }
         let tasks = discover_tasks(p);
         assert_eq!(
             default_build_task(&tasks).map(|t| t.command.as_str()),

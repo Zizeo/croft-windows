@@ -23,13 +23,33 @@ pub(in crate::app) fn lldb_dap_rank(name: &str) -> Option<i64> {
 /// none is installed.
 pub(in crate::app) fn lldb_dap_path() -> Option<String> {
     let xcode = "/Library/Developer/CommandLineTools/usr/bin/lldb-dap";
-    if std::path::Path::new(xcode).is_file() {
+    if crate::proc::find::runnable(Path::new(xcode)) {
         return Some(xcode.to_string());
     }
-    if let Some(found) =
-        crate::platform::env::find_lldb_dap_on_path(std::env::var_os("PATH").as_deref())
-    {
-        return Some(found.to_string_lossy().into_owned());
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let mut best: Option<(i64, String)> = None;
+        for dir in std::env::split_paths(&path_var) {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Some(rank) = lldb_dap_rank(&name) else {
+                    continue;
+                };
+                let full = entry.path();
+                if crate::proc::find::runnable(&full)
+                    && best.as_ref().is_none_or(|(r, _)| rank > *r)
+                {
+                    best = Some((rank, full.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        if let Some((_, found)) = best {
+            return Some(found);
+        }
     }
     #[cfg(windows)]
     {
@@ -40,10 +60,8 @@ pub(in crate::app) fn lldb_dap_path() -> Option<String> {
             }
         }
         dirs.push(std::path::PathBuf::from(r"C:\Program Files\LLVM\bin"));
-        for dir in dirs {
-            if let Some(found) = crate::platform::env::executable_in_dir(&dir, "lldb-dap") {
-                return Some(found.to_string_lossy().into_owned());
-            }
+        if let Some(found) = crate::proc::find::first_in("lldb-dap", dirs) {
+            return Some(found.to_string_lossy().into_owned());
         }
     }
     None
@@ -63,30 +81,26 @@ pub(in crate::app) fn lldb_dap_missing_message() -> String {
     format!("lldb-dap not found ({hint})")
 }
 
-/// Whether `path` is a regular file with the executable bit set — i.e. a
-/// compiled binary or script croft can run directly (`./file`) and debug via
-/// lldb-dap without a build step. The honest signal for "directly executable",
-/// since such files usually have no extension.
-pub(in crate::app) fn is_executable_file(path: &Path) -> bool {
-    crate::platform::fs::is_executable(path)
-}
-
 impl App {
     /// Debug: Install Go Debugger (delve) (#264). Runs `go install` in a
     /// terminal pane, where the user sees the command and its output: that
     /// visible run is the consent, as for a coverage tool. Without Go there
     /// is nothing to run it with, so it says that instead.
     pub(in crate::app) fn install_delve(&mut self) {
-        if !crate::dap::install::go_on_path() {
+        let Some(go) = crate::proc::find::go() else {
             self.status = crate::dap::install::dlv_missing_message(false);
             return;
-        }
+        };
         match crate::widgets::terminal::PtyTerminal::new(self.roots.primary()) {
             Ok(mut term) => {
                 term.set_manual_name(Some(String::from("delve install")));
-                let cmd = crate::dap::install::dlv_install_command(
+                #[cfg(windows)]
+                let cmd = crate::dap::install::dlv_install_command_for(
                     crate::tasks::ShellFlavor::host_default(),
+                    &go,
                 );
+                #[cfg(not(windows))]
+                let cmd = crate::dap::install::dlv_install_command(&go);
                 term.write_input(format!("{cmd}\r").as_bytes());
                 self.insert_terminal(term);
                 self.show_terminal = true;

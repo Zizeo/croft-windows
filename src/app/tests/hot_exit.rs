@@ -60,7 +60,7 @@ fn croft_loch_draws_the_unsaved_prompt_as_a_tinted_card() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, _) = app_with_unsaved_file(tmp.path());
     app.theme = crate::theme::Theme::from_id("loch");
-    let t = crate::widgets::surface::tones(app.theme).unwrap();
+    let t = crate::theme::tones(app.theme).unwrap();
     press_ctrl_q(&mut app);
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
@@ -2776,11 +2776,17 @@ fn a_restored_editor_focus_is_drawn_on_the_editor() {
     let state = app.capture_session_state();
 
     let mut next = App::new(tmp.path().to_path_buf()).unwrap();
-    assert!(next.tree.focused, "a new window starts in the Explorer");
+    assert!(
+        side_view_has_keys(&next, SidebarView::Explorer),
+        "a new window starts in the Explorer"
+    );
     next.apply_session_state(&state);
     assert!(next.focus == Pane::Editor, "keys go to the editor");
     assert!(next.editor.focused, "the editor draws focused");
-    assert!(!next.tree.focused, "the Explorer does not");
+    assert!(
+        !side_view_has_keys(&next, SidebarView::Explorer),
+        "the Explorer does not"
+    );
 }
 
 /// #2670: screen reader mode read the pane behind eight pop-ups (the

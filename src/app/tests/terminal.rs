@@ -616,7 +616,7 @@ fn terminal_decoration_dot_click_is_not_hijacked_by_the_sidebar_splitter() {
     );
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "pressing a decoration dot must not start a sidebar resize"
     );
     assert!(
@@ -3140,7 +3140,7 @@ fn dragging_terminal_splitter_resizes_terminal() {
         row: 15,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.splitter_drag, Some(SplitterDrag::Terminal));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Terminal)));
     // Drag the splitter up to row 10: terminal height = 20 - 10 = 10.
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
@@ -3168,7 +3168,7 @@ fn terminal_drag_grabs_one_row_above_seam() {
         row: 14,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.splitter_drag, Some(SplitterDrag::Terminal));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Terminal)));
 }
 
 #[test]
@@ -4185,7 +4185,7 @@ fn osc_9_4_progress_paints_a_border_gauge_and_pill_percent() {
     );
     // Croft Loch keeps the gauge on its palette: the accent eased into the
     // canvas, not VS Code's blue. The focused pane's name is the strong ink.
-    if let Some(t) = crate::widgets::surface::tones(app.theme) {
+    if let Some(t) = crate::theme::tones(app.theme) {
         let buf = term.backend().buffer();
         let quiet = crate::gradient::rgb_color(crate::gradient::lerp_rgb(t.accent, t.canvas, 0.25));
         assert_eq!(buf[(inner.x, area.y + area.height - 1)].fg, quiet);

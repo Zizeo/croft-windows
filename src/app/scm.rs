@@ -153,11 +153,7 @@ pub enum BranchPurpose {
 /// A COMMITS graph reply: the root and revspec it answers, and the rows.
 /// Tagged rather than bare so a reply for a since-left root or a superseded
 /// view is discarded on drain (#348).
-pub(super) type GraphReply = (
-    PathBuf,
-    Option<String>,
-    Vec<crate::widgets::commit_graph::GraphRow>,
-);
+pub(super) type GraphReply = (PathBuf, Option<String>, Vec<crate::git::GraphRow>);
 
 impl App {
     /// Re-query git status, but no more than once every ~400ms to avoid
@@ -1512,7 +1508,7 @@ impl App {
                 Some(spec) => crate::git::branch_history_range(&root, spec, 400),
                 None => crate::git::commit_graph(&root, 400),
             };
-            let rows = crate::widgets::commit_graph::layout_graph(commits);
+            let rows = crate::git::layout_graph(commits);
             (root, revspec, rows)
         });
         match job {
@@ -1762,20 +1758,20 @@ impl App {
         // Asked of git itself, right before acting: Source Control's own
         // status may not have arrived yet, or be the last folder's, and
         // `git init` inside a repository nests a new one in it (#871).
-        let inside = crate::proc::command("git")
-            .arg("-C")
-            .arg(&folder)
+        let inside = crate::git::Git::new()
+            .at(&folder)
             .args(["rev-parse", "--is-inside-work-tree"])
+            .into_command()
             .output()
             .is_ok_and(|out| out.status.success());
         if inside {
             self.status = format!("{} is already in a Git repository", folder.display());
             return;
         }
-        match crate::proc::command("git")
-            .arg("-C")
-            .arg(&folder)
+        match crate::git::Git::new()
+            .at(&folder)
             .arg("init")
+            .into_command()
             .output()
         {
             Ok(out) if out.status.success() => {
@@ -3505,7 +3501,7 @@ impl App {
         );
         // The diff row showing this line; a deletion bar sits on the line
         // after the removed run, so its hunk is the row just above.
-        use crate::widgets::diff::DiffRow;
+        use crate::diff::DiffRow;
         let at = data
             .rows
             .iter()
@@ -4285,7 +4281,7 @@ impl App {
     pub(super) fn scm_menu_layout(&self) -> Option<ScmMenuLayout> {
         use crate::widgets::scm_menu;
         let menu = self.context_menu.as_ref()?;
-        let card = crate::widgets::surface::tones(self.theme).is_some();
+        let card = crate::theme::tones(self.theme).is_some();
         let op = match menu.look {
             MenuLook::Panel => return None,
             MenuLook::CommitActions => {

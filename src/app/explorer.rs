@@ -440,6 +440,23 @@ impl App {
         if report.is_empty() {
             return settled;
         }
+        self.announce_external_changes(report);
+        // Keep the watcher's active-file baseline aligned with the reload so
+        // a just-applied change doesn't re-trigger on the next poll.
+        self.sync_open_file_poll_mtime();
+        true
+    }
+
+    /// Say what a sweep found: a conflict asks, a deletion or a failed
+    /// reload is said in the status line, a reload says what was reloaded.
+    /// Also for a PDF rebuild that lands on a job after its sweep (#2827),
+    /// which is why the watcher's baselines are left to the sweep: moved
+    /// here, a landing would take in writes to other files that no sweep
+    /// had looked at, and they would never reload.
+    pub(super) fn announce_external_changes(
+        &mut self,
+        report: crate::widgets::editor::ExternalReloadReport,
+    ) {
         // The active file changed on disk under a clean buffer: its coverage
         // marks describe the old text now, so they dim like an edit's (#263).
         if let Some(active) = self.editor.path.as_ref()
@@ -509,10 +526,6 @@ impl App {
                 self.status = format!("Reloaded {n} files changed on disk");
             }
         }
-        // Keep the watcher's active-file baseline aligned with the reload so
-        // a just-applied change doesn't re-trigger on the next poll.
-        self.sync_open_file_poll_mtime();
-        true
     }
 
     /// A dirty buffer collided with an external write. Surface it unmissably
@@ -823,7 +836,7 @@ impl App {
         let root = self.tree.root.clone();
         if self.deps_fetched.as_ref() != Some(&root) {
             self.deps_fetched = Some(root.clone());
-            self.dep_ecosystems = crate::widgets::dependencies::detect_ecosystems(&root);
+            self.dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
             self.dependencies
                 .set_header(crate::widgets::dependencies::header_label(
                     &self.dep_ecosystems,
@@ -837,7 +850,7 @@ impl App {
             {
                 let job =
                     crate::jobs::Job::spawn("dependencies", crate::jobs::Start::Now, move || {
-                        crate::widgets::dependencies::fetch_dependencies(&root)
+                        crate::dependencies::fetch_dependencies(&root)
                     });
                 match job {
                     Ok(job) => {
@@ -1222,6 +1235,10 @@ impl App {
         let lane_rows = self.agent_lane_panel_rows();
         self.agent_lane_panel.set_rows(lane_rows);
 
+        // The sections share the Explorer's focus, as VS Code dims them
+        // together when the side bar loses the keyboard.
+        let cx =
+            self.view_cx(self.focus == Pane::Tree && self.sidebar_view == SidebarView::Explorer);
         let folders_visible = self.explorer_views.is_visible(ExplorerView::Folders);
         if !folders_visible {
             // The tree isn't painted, so zero its geometry too — otherwise a
@@ -1231,7 +1248,7 @@ impl App {
         }
         if area.height == 0 || area.width == 0 {
             if folders_visible {
-                frame.render_widget(&mut self.tree, area);
+                self.tree.draw(&cx, area, frame.buffer_mut());
             }
             return;
         }
@@ -1308,11 +1325,11 @@ impl App {
             y = y.saturating_add(h);
             match v {
                 ExplorerView::Folders => {
-                    frame.render_widget(&mut self.tree, rect);
+                    self.tree.draw(&cx, rect, frame.buffer_mut());
                     // Croft Loch: every stacked section ends on a hairline,
                     // so the tree's blank bottom padding row takes the same
                     // seam when a section follows it.
-                    if let Some(t) = crate::widgets::surface::tones(self.theme)
+                    if let Some(t) = crate::theme::tones(self.theme)
                         && rect.bottom() < area.bottom()
                         && rect.height > 1
                     {
@@ -1328,11 +1345,13 @@ impl App {
                         );
                     }
                 }
-                ExplorerView::OpenEditors => frame.render_widget(&mut self.open_editors, rect),
-                ExplorerView::Outline => frame.render_widget(&mut self.outline, rect),
-                ExplorerView::Timeline => frame.render_widget(&mut self.timeline, rect),
-                ExplorerView::Dependencies => frame.render_widget(&mut self.dependencies, rect),
-                ExplorerView::AgentLane => frame.render_widget(&mut self.agent_lane_panel, rect),
+                ExplorerView::OpenEditors => self.open_editors.draw(&cx, rect, frame.buffer_mut()),
+                ExplorerView::Outline => self.outline.draw(&cx, rect, frame.buffer_mut()),
+                ExplorerView::Timeline => self.timeline.draw(&cx, rect, frame.buffer_mut()),
+                ExplorerView::Dependencies => self.dependencies.draw(&cx, rect, frame.buffer_mut()),
+                ExplorerView::AgentLane => {
+                    self.agent_lane_panel.draw(&cx, rect, frame.buffer_mut())
+                }
             }
         }
     }
@@ -2294,6 +2313,9 @@ impl App {
         // refusing NEW debug builds until the stale compile finished.
         self.disarm_failure_breakpoint();
         self.pending_test_debug = None;
+        // A launch waiting for its debugger was asked for in the old
+        // workspace: a Debug Test there would run in this one (#2803).
+        self.forget_parked_setup_launches();
         if self.sidebar_view == SidebarView::Testing {
             self.discover_tests();
         }

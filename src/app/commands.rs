@@ -910,6 +910,7 @@ impl App {
     /// their dedicated chords use, so the palette can never drift from the
     /// keyboard surface.
     pub(crate) fn run_command(&mut self, cmd: crate::widgets::command_palette::Command) {
+        let _turn = crate::proc::UiTurn::enter();
         use crate::widgets::command_palette::Command as Cmd;
         use crate::widgets::editor::CaseTransform;
         // The tab a tab command acts on (#1427): the clicked tab when a
@@ -1445,6 +1446,19 @@ impl App {
             Cmd::MoveEditorToNextGroup => self.move_active_editor_to_adjacent_group(true),
             Cmd::MoveEditorToPreviousGroup => self.move_active_editor_to_adjacent_group(false),
             Cmd::SplitEditor => self.split_editor(),
+            Cmd::SplitEditorUp => self.split_editor_dir(editor_layout::SplitDir::Vertical, false),
+            Cmd::SplitEditorDown => self.split_editor_dir(editor_layout::SplitDir::Vertical, true),
+            Cmd::SplitEditorLeft => {
+                self.split_editor_dir(editor_layout::SplitDir::Horizontal, false)
+            }
+            Cmd::SplitEditorInGroup => self.split_in_group(),
+            Cmd::MoveEditorToAboveGroup => self.move_active_editor(editor_layout::Dir::Up),
+            Cmd::MoveEditorToBelowGroup => self.move_active_editor(editor_layout::Dir::Down),
+            Cmd::MoveEditorToLeftGroup => self.move_active_editor(editor_layout::Dir::Left),
+            Cmd::MoveEditorToRightGroup => self.move_active_editor(editor_layout::Dir::Right),
+            Cmd::MoveEditorToNewWindow => self.move_into_new_window(tab_target),
+            Cmd::CopyEditorToNewWindow => self.copy_into_new_window(tab_target),
+            Cmd::RevealActiveFileInExplorer => self.reveal_active_file_in_explorer(),
             // The chords' own moves (#843): Cmd+Opt+Left / Right have no
             // `Ctrl` form off macOS.
             Cmd::FocusLeftEditorGroup => self.focus_editor_group(true),
@@ -1980,6 +1994,7 @@ impl App {
             Cmd::SetQuickInputPosition => self.open_quick_input_position_picker(),
             Cmd::CustomizeLayout => self.open_customize_layout_menu(),
             Cmd::ToggleMinimap => self.toggle_minimap(),
+            Cmd::ToggleMinimapSide => self.toggle_minimap_side(),
             Cmd::ProblemsToggleProjectAuto => {
                 // auto -> on -> off -> auto. Cycling rather than a boolean
                 // because `auto` is a distinct answer from both, not a
@@ -2072,11 +2087,17 @@ impl App {
                                 // last failing status kept, so one failing
                                 // project fails the sweep.
                                 let mut done: Option<std::io::Result<std::process::Output>> = None;
+                                // tsc (or npx) is a Node program: under the
+                                // node croft found off its PATH (#2809).
+                                let node = crate::node::dir();
                                 for (program, args) in runs {
-                                    let out = std::process::Command::new(&program)
-                                        .args(&args)
-                                        .current_dir(&root_for_thread)
-                                        .output();
+                                    let out = crate::node::put(
+                                        std::process::Command::new(&program)
+                                            .args(&args)
+                                            .current_dir(&root_for_thread),
+                                        node.as_deref(),
+                                    )
+                                    .output();
                                     done = Some(match (done, out) {
                                         (Some(Ok(mut acc)), Ok(o)) => {
                                             acc.stdout.extend(o.stdout);
@@ -2218,6 +2239,7 @@ impl App {
             Cmd::ShowOutgoingCalls => self.request_call_hierarchy_at_cursor(false),
             Cmd::EditBreakpointCondition => self.debug_edit_condition(),
             Cmd::StepOver => self.debug_step("next"),
+            Cmd::ShowContextMenu => self.show_context_menu(),
             Cmd::ContinueDebugging => self.debug_continue(),
             Cmd::StepInto => self.debug_step("stepIn"),
             Cmd::StepOut => self.debug_step("stepOut"),

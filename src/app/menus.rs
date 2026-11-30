@@ -42,6 +42,12 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::SplitEditor => Some("⌘\\"),
         MenuAction::SplitEditorUp => Some("⌘K ⌘\\"),
         MenuAction::SplitInGroup => Some("⌘K ⇧⌘\\"),
+        MenuAction::SplitEditorDown => Some("⌘K ⌥↓"),
+        MenuAction::SplitEditorLeft => Some("⌘K ⌥←"),
+        MenuAction::MoveEditorUp => Some("⌘K ⇧↑"),
+        MenuAction::MoveEditorDown => Some("⌘K ⇧↓"),
+        MenuAction::MoveEditorLeft => Some("⌘K ⇧←"),
+        MenuAction::MoveEditorRight => Some("⌘K ⇧→"),
         MenuAction::FocusGroupLeft => Some("⌥⌘←"),
         MenuAction::FocusGroupRight => Some("⌥⌘→"),
         MenuAction::CopyIntoNewWindow(_) => Some("⌘K O"),
@@ -138,14 +144,6 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         | MenuAction::SetLineEnding(_)
         | MenuAction::SetEncoding(_)
         | MenuAction::SetIndentStyle(_) => None,
-        // The editor-group moves and splits in the tab menu: croft binds
-        // none of them, and the palette's group moves carry no chord either.
-        MenuAction::SplitEditorLeft
-        | MenuAction::SplitEditorDown
-        | MenuAction::MoveEditorUp
-        | MenuAction::MoveEditorDown
-        | MenuAction::MoveEditorLeft
-        | MenuAction::MoveEditorRight => None,
         // Copy Permalink and Open on Remote (#1610): their palette commands
         // carry no chord either.
         MenuAction::CopyPermalink | MenuAction::OpenOnRemote => None,
@@ -177,6 +175,19 @@ pub(super) fn menu_action_command(
         MenuAction::TerminalCommandHistory => Cmd::TerminalCommandHistory,
         MenuAction::OpenScrollbackInEditor => Cmd::TerminalOpenScrollback,
         MenuAction::CloseOtherTabs(_) => Cmd::CloseOtherEditors,
+        // The tab menu's Split & Move rows (#871): their palette commands
+        // act on the active tab, as the rows act on theirs.
+        MenuAction::SplitEditorUp => Cmd::SplitEditorUp,
+        MenuAction::SplitEditorDown => Cmd::SplitEditorDown,
+        MenuAction::SplitEditorLeft => Cmd::SplitEditorLeft,
+        MenuAction::SplitInGroup => Cmd::SplitEditorInGroup,
+        MenuAction::MoveEditorUp => Cmd::MoveEditorToAboveGroup,
+        MenuAction::MoveEditorDown => Cmd::MoveEditorToBelowGroup,
+        MenuAction::MoveEditorLeft => Cmd::MoveEditorToLeftGroup,
+        MenuAction::MoveEditorRight => Cmd::MoveEditorToRightGroup,
+        MenuAction::MoveIntoNewWindow(_) => Cmd::MoveEditorToNewWindow,
+        MenuAction::CopyIntoNewWindow(_) => Cmd::CopyEditorToNewWindow,
+        MenuAction::RevealInExplorer(_) => Cmd::RevealActiveFileInExplorer,
         _ => return None,
     })
 }
@@ -670,7 +681,7 @@ impl App {
         let grad = self.popup_gradient();
         // The top-level panel; the open submenu's parent row stays highlighted.
         let top = menu.scroll_for(clipped.height.saturating_sub(2) as usize);
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         if let Some(t) = tones {
             // The keyboard is in the submenu while one is open, so its
             // parent row keeps an unfocused band without the accent bar.
@@ -737,7 +748,7 @@ impl App {
         selected: usize,
         top: usize,
         focused: bool,
-        t: crate::widgets::surface::Tones,
+        t: crate::theme::Tones,
     ) {
         use crate::widgets::surface;
         let rect = rect.intersection(frame.area());
@@ -1570,12 +1581,7 @@ impl App {
                 }
             }
             MenuAction::ToggleMinimap => self.toggle_minimap(),
-            MenuAction::SetMinimapSide(side) => {
-                self.minimap_side = side;
-                // The strip jumps columns: evict the old placement so it
-                // doesn't ghost, and force a rebake at the new position.
-                self.disable_minimap_image();
-            }
+            MenuAction::SetMinimapSide(side) => self.set_minimap_side(side),
             MenuAction::SetLanguage(lang) => {
                 self.editor.pick_language(lang);
                 self.status = format!("Language Mode: {}", self.editor.language_label());

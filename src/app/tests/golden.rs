@@ -1009,11 +1009,13 @@ fn every_golden_belongs_to_a_scene() {
         return;
     };
     // Goldens other test modules save here: the key ledger's, the
-    // command registry's and the git module's recorded calls.
-    const SAVED_ELSEWHERE: [&str; 3] = ["key-ledger", "commands", "git-calls"];
+    // command registry's, the git and ssh modules' recorded calls and the
+    // right-click menus.
+    const SAVED_ELSEWHERE: [&str; 4] = ["key-ledger", "commands", "git-calls", "ssh-calls"];
     let owned: Vec<String> = owned_goldens()
         .into_iter()
         .chain(SAVED_ELSEWHERE.map(String::from))
+        .chain(super::right_click::RIGHT_CLICK_GOLDENS.map(String::from))
         .map(|name| format!("{name}.txt"))
         .collect();
     let mut orphans: Vec<String> = entries
@@ -1429,7 +1431,7 @@ fn open_scm_flyout(app: &mut App, label: &str) {
 #[test]
 fn source_control_actions_menu_in_a_plain_theme() {
     let plain = crate::theme::Theme::BLACK;
-    assert!(crate::widgets::surface::tones(plain).is_none());
+    assert!(crate::theme::tones(plain).is_none());
     let mut failures = Vec::new();
     let (_fixture, mut app) = scm_menu_app(plain);
     failures.extend(workbench_scene_result("scm-menu-plain", &mut app));
@@ -1452,7 +1454,7 @@ fn source_control_actions_menu_in_a_plain_theme() {
 #[test]
 fn source_control_actions_menu_as_a_card() {
     let card = crate::theme::Theme::default();
-    assert!(crate::widgets::surface::tones(card).is_some());
+    assert!(crate::theme::tones(card).is_some());
     let mut failures = Vec::new();
     // The pointer on the first action row lifts it.
     let (_fixture, mut app) = scm_menu_app(card);

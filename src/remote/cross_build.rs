@@ -163,11 +163,7 @@ pub(super) fn cross_tool_path_from(path: Option<&OsStr>, home: Option<&OsStr>) -
 }
 
 pub(super) fn cross_tool_program(tool: &str) -> Option<PathBuf> {
-    find_executable_in_dirs(tool, &cross_tool_search_dirs())
-}
-
-pub(super) fn find_executable_in_dirs(tool: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    crate::platform::env::find_executable_in(tool, dirs)
+    crate::proc::find::first_in(tool, cross_tool_search_dirs())
 }
 
 /// A `Command` for a cross-build tool, resolved to its absolute path and run
@@ -354,14 +350,32 @@ pub(super) fn try_local_cross_install(
         anyhow::bail!("remote mkdir exited with {mkdir}");
     }
 
-    let lane = crate::remote_bulk::BulkLane::new(crate::remote_bulk::LaneMode::SharedMux, 0);
-    ship_local_file_to_remote(
-        &lane,
-        &ssh.socket_path,
-        &ssh.host,
-        &binary,
-        ".cargo/bin/croft.new",
-    )?;
+    #[cfg(not(unix))]
+    {
+        let lane = crate::remote_bulk::BulkLane::new(crate::remote_bulk::LaneMode::SharedMux, 0);
+        ship_local_file_to_remote(
+            &lane,
+            &ssh.socket_path,
+            &ssh.host,
+            &binary,
+            ".cargo/bin/croft.new",
+        )?;
+    }
+    #[cfg(unix)]
+    {
+        let ssh_e = rsync_transport(&ssh.socket_path);
+        let dest = format!("{}:.cargo/bin/croft.new", ssh.host);
+        let rsync_status = crate::proc::command("rsync")
+            .args(["-az", "--checksum", "-e"])
+            .arg(&ssh_e)
+            .arg(&binary)
+            .arg(&dest)
+            .status()
+            .context("rsyncing croft binary to remote")?;
+        if !rsync_status.success() {
+            anyhow::bail!("rsync exited with {rsync_status}");
+        }
+    }
 
     // Atomic-swap the freshly-shipped binary into place. `mv` on the
     // same filesystem is the standard way to avoid the race where a

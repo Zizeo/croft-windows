@@ -184,6 +184,7 @@ impl ManagedChild {
         self.child.id()
     }
 
+    #[allow(dead_code)]
     pub fn child_mut(&mut self) -> &mut Child {
         &mut self.child
     }
@@ -232,6 +233,7 @@ impl ManagedChild {
         self.child
     }
 
+    #[allow(dead_code)]
     pub fn kill_tree(&mut self) {
         #[cfg(unix)]
         {

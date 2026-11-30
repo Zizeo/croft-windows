@@ -37,13 +37,17 @@ mod dap;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod deep_link;
 mod default_formatter;
+mod dependencies;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod devcontainer;
+mod diff;
 mod docx;
 mod editorconfig;
 mod emmet;
 mod file_encoding;
+mod file_index;
 mod file_ref;
+mod find;
 mod fleet;
 mod gh;
 mod ghostty;
@@ -83,6 +87,7 @@ mod mem_relief;
 mod merge;
 mod merge_editor;
 mod net;
+mod node;
 mod notebook;
 mod notebook_kernel;
 mod notifications;
@@ -109,6 +114,7 @@ mod proc;
 mod profiles;
 mod program_status;
 mod provenance;
+mod python_env;
 mod quick_select;
 mod quickfix;
 mod rebase_todo;
@@ -122,6 +128,7 @@ mod review_threads;
 mod rewind;
 mod sarif;
 mod scrubber;
+mod search;
 mod search_editor;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod session;
@@ -156,6 +163,8 @@ mod triggers;
 mod undo_rebase;
 mod update_check;
 mod update_watch;
+#[cfg(test)]
+mod view_boundary;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod view_ipc;
 mod vim;

@@ -54,6 +54,7 @@ mod popups;
 mod prompts;
 mod remote_sessions;
 mod review;
+mod right_click;
 mod runners;
 mod save_restore;
 mod scm;
@@ -123,18 +124,20 @@ use workbench::*;
 use crate::lsp::manager::CompletionTrigger;
 use crate::lsp::manager::{diagnostics_by_source, diagnostics_source, diagnostics_store_key};
 use crate::paths::croft_cache_dir;
+use crate::proc::info::cwd_of_pid;
 use crate::theme::BRAND_ORANGE;
-use crate::widgets::terminal::cwd_of_pid;
 
+use crate::dependencies::{Dependency, Ecosystem};
+use crate::search::SearchRequest;
 use crate::widgets::{
-    dependencies::{DependenciesPanel, Dependency, Ecosystem},
+    dependencies::DependenciesPanel,
     editor::{Editor, EditorTabs},
     file_tree::FileTree,
     open_editors::{OpenEditorItem, OpenEditorsPanel},
     outline::OutlinePanel,
     remote::RemotePanel,
     run_debug::RunDebugPanel,
-    search::{SearchPanel, SearchProgress, SearchRequest},
+    search::{SearchPanel, SearchProgress},
     source_control::SourceControlPanel,
     terminal::{MouseAction, MouseButtonKind, MouseMods, PtyTerminal},
     timeline::TimelinePanel,
@@ -1884,39 +1887,18 @@ pub struct App {
     /// scrollback. `None` whenever the pointer is inside the pane or the
     /// button is released.
     terminal_select_autoscroll: Option<TerminalSelectAutoScroll>,
-    /// Pane whose scrollbar is currently being dragged with the left mouse button.
-    scrollbar_drag: Option<Pane>,
-    /// True while the editor's horizontal scrollbar thumb is being dragged.
-    /// Only the editor has a horizontal bar, so a bool suffices.
-    editor_hscrollbar_drag: bool,
-    /// A left press in the editor's breakpoint lane toggled a breakpoint
-    /// (#1544), so the rest of that gesture belongs to the lane: drags are
-    /// dropped until the release. Without it the first drag (some terminals
-    /// send one at the press cell) would anchor a selection at the caret and
-    /// walk the caret to the clicked line, undoing the caret-preserving
-    /// click. Cleared on the release and on the next press.
-    breakpoint_lane_press: bool,
+    /// The drag a left press started on a splitter, a scrollbar, the
+    /// minimap or the breakpoint lane, until its release. One value, so two
+    /// cannot be under way at once; a new press replaces it (#2859).
+    gesture: Option<Gesture>,
     /// The line a triple-click or a line-number press selected (#1570): a
     /// drag from it selects whole lines, from this one to the line under
     /// the pointer. Cleared on the release and on the next press.
     editor_line_drag: Option<usize>,
-    /// A left-drag is moving the OUTLINE panel's scrollbar thumb. The outline
-    /// is not a focusable `Pane`, so it gets its own drag latch rather than
-    /// riding `scrollbar_drag`.
-    outline_scrollbar_drag: bool,
     /// The secondary side bar's own view of the Outline (scroll and hit
     /// rects), swapped into `outline` around that bar's render and mouse
     /// handling so the two hosts scroll and click independently (#1326).
     secondary_outline: crate::widgets::outline::OutlineView,
-    /// The secondary Outline's scrollbar thumb is being dragged.
-    secondary_outline_scrollbar_drag: bool,
-    /// Scrollbar-thumb drag latches for the other stacked Explorer sub-views,
-    /// matching `outline_scrollbar_drag` (none is a focusable `Pane`).
-    open_editors_scrollbar_drag: bool,
-    timeline_scrollbar_drag: bool,
-    deps_scrollbar_drag: bool,
-    testing_scrollbar_drag: bool,
-    graph_scrollbar_drag: bool,
     welcome: WelcomeState,
     /// One-shot background refresh of the remote extension index. Polled in the
     /// main loop; rebuilds the Extensions panel once if the verified cache
@@ -2028,11 +2010,11 @@ pub struct App {
     /// Channel to the background search worker. Each keystroke or toggle
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
-    search_query_tx: std::sync::mpsc::Sender<crate::widgets::search::SearchRequest>,
+    search_query_tx: std::sync::mpsc::Sender<crate::search::SearchRequest>,
     /// Results coming back from the search worker: `(query, hits)`. The
     /// query is echoed so we can drop stale results when the user has
     /// typed past the query that produced them.
-    search_results_rx: std::sync::mpsc::Receiver<crate::widgets::search::SearchEvent>,
+    search_results_rx: std::sync::mpsc::Receiver<crate::search::SearchEvent>,
     /// Pixel size of one terminal cell, captured in `init_graphics`.
     /// Required to bake OSC-1337 images at exact viewport pixel size so
     /// iTerm draws them with no stretching or letterboxing.
@@ -2124,8 +2106,6 @@ pub struct App {
     /// was hidden) are dropped.
     chrome_sent: std::collections::HashMap<&'static str, u64>,
     chrome_seen: std::collections::HashSet<&'static str>,
-    /// A left-drag is panning the view via the minimap strip.
-    minimap_drag: bool,
     /// Clipboard read entrypoint. Production uses the host clipboard; tests
     /// can swap in a deterministic reader for Cmd+V routing assertions.
     clipboard_reader: fn() -> Option<String>,
@@ -2394,8 +2374,6 @@ pub struct App {
     /// default 35% split; Some = a user-specified pinned height. Stored
     /// in cells (not percent) so it doesn't drift on window resize.
     terminal_height: Option<u16>,
-    /// Active splitter drag, if any. Cleared on mouse-up.
-    splitter_drag: Option<SplitterDrag>,
     /// Last-rendered geometry of the vertical splitter column (between
     /// sidebar and editor) and the horizontal splitter row (between
     /// editor and terminal). Used by the mouse handler to hit-test cleanly
@@ -2716,7 +2694,7 @@ pub struct App {
     search_editor_job: Option<(
         PathBuf,
         crate::search_editor::Header,
-        std::sync::mpsc::Receiver<Vec<crate::widgets::search::SearchHit>>,
+        std::sync::mpsc::Receiver<Vec<crate::search::SearchHit>>,
     )>,
     /// The open SARIF logs (path, disk stamp) the published diagnostics were
     /// built from (#577); a different set means publish again.
@@ -3108,9 +3086,17 @@ pub struct App {
     pub welcome_tour_button: Rect,
     /// The `gh` executable GitHub features run; tests point it at a stand-in.
     gh_program: PathBuf,
+    /// How long one code scanning `gh` call may take (#2786); tests shorten it.
+    gh_limit: std::time::Duration,
+    /// Code scanning's asks of GitHub in flight (#2786): the analyses to
+    /// offer, the alert behind a result, a dismissal, an analysis to open.
+    code_scan_asks: Vec<crate::jobs::Job<code_scanning::CodeScanAnswer>>,
     /// The SARIF result a code scanning dismissal is for (#577): its log's
     /// path and its run and result indices, marked suppressed on success.
-    dismiss_target: Option<(PathBuf, usize, usize)>,
+    dismiss_target: Option<code_scanning::DismissTarget>,
+    /// The workspace folder the code scanning analysis picker was filled
+    /// from, which the analysis picked is fetched from (#2786).
+    code_scan_picker_root: Option<PathBuf>,
     /// The SARIF location a Locate prompt is open for (#577): its URI and
     /// the 1-based line and column to land on.
     sarif_locate_pending: Option<(String, i64, i64)>,
@@ -3410,6 +3396,10 @@ pub struct App {
     /// alive but hidden until Cmd+K ⇧T restores the newest or the tick reaps
     /// entries older than [`UNDO_CLOSE_GRACE`]. Newest last.
     pub closed_terminals: Vec<ClosedTerminal>,
+    /// Panes being ended on background jobs ([`App::end_terminal`]): their
+    /// shell's hang-up grace and the wait for their reader never stop the
+    /// UI. The tick clears the finished ones; quitting waits for them all.
+    ending_terminals: Vec<crate::jobs::Job<()>>,
     /// Recently closed editor tabs (VS Code "Reopen Closed Editor"): the
     /// path plus enough view state (pin, cursor, scroll) to restore the tab
     /// as it was. Newest last; Cmd+K ⇧W pops. Bounded at
@@ -3495,6 +3485,11 @@ pub struct App {
     pending_debug_launch: Option<PendingDebugLaunch>,
     /// The `${input:…}` values a launch or task is asking for (#1424).
     input_run: Option<InputRun>,
+    /// Debuggers being prepared off the UI thread, and the launches that
+    /// wait for them (#2803).
+    debug_setups: Vec<debugger::DebugSetup>,
+    /// What prepares a debugger on this machine; a test puts a stand-in here.
+    debug_tooling: std::sync::Arc<dyn crate::dap::install::DebugTooling>,
     /// F5's C/C++ build running off the UI thread (#1359): the source it
     /// debugs and where the build's result arrives. `poll_debug_build`
     /// launches lldb-dap on the program once it is built.
@@ -3747,13 +3742,13 @@ pub struct App {
     pending_replace_all: Option<(usize, usize, usize)>,
     /// Cached workspace file index. Built lazily on first Cmd+P and
     /// shared across reopens so repeated invocations are instant.
-    file_finder_index: Option<std::sync::Arc<Vec<crate::widgets::file_finder::FileEntry>>>,
+    file_finder_index: Option<std::sync::Arc<Vec<crate::file_index::FileEntry>>>,
     /// The background build of that index: App::new starts one that walks
     /// the workspace, so Cmd+P opens against the hot index instead of
     /// walking on the UI thread, and file changes start rebuilds. None once
     /// the index has landed, or the build's thread died (#2618), or no build
     /// was started.
-    file_finder_index_job: Option<crate::jobs::Job<Vec<crate::widgets::file_finder::FileEntry>>>,
+    file_finder_index_job: Option<crate::jobs::Job<Vec<crate::file_index::FileEntry>>>,
     /// Set when a rebuild was requested while one was already in flight.
     /// poll_file_finder_index starts it once that one ends, landed or
     /// crashed (#2618), so a long-running rebuild (multi-GB monorepo) can
@@ -4059,7 +4054,7 @@ impl App {
         // Detect the workspace's package ecosystems up front so the DEPENDENCIES
         // section's visibility, ⋯-menu entry, and header are correct before the
         // first sync tick. Re-detected on every re-root (see sync_explorer_panels).
-        let dep_ecosystems = crate::widgets::dependencies::detect_ecosystems(&root);
+        let dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
         dependencies.set_header(crate::widgets::dependencies::header_label(&dep_ecosystems));
         // The active profile (#618) decides which settings, keybindings and
         // snippets files are read below, so it is chosen first. Never under
@@ -4180,11 +4175,7 @@ impl App {
         let (search_results_tx, search_results_rx) = std::sync::mpsc::channel();
         let search_root = root.clone();
         std::thread::spawn(move || {
-            crate::widgets::search::search_worker_loop(
-                search_root,
-                search_query_rx,
-                search_results_tx,
-            );
+            crate::search::search_worker_loop(search_root, search_query_rx, search_results_tx);
         });
         // Pre-build the Cmd+P file index on a background job so the
         // first Cmd+P keystroke does not stall the UI for the length of a
@@ -4195,7 +4186,7 @@ impl App {
         let file_finder_index_job = crate::jobs::Job::spawn(
             FILE_INDEX_THREAD,
             crate::jobs::Start::AfterFirstFrame,
-            move || crate::widgets::file_finder::build_file_index(&index_root),
+            move || crate::file_index::build_file_index(&index_root),
         )
         .ok();
         let fs_watch = FsWatch::spawn(&root, &tree);
@@ -4435,18 +4426,9 @@ impl App {
             modified_click: ModifiedClickTracker::default(),
             ports_click: ClickTracker::default(),
             terminal_select_autoscroll: None,
-            scrollbar_drag: None,
-            editor_hscrollbar_drag: false,
-            breakpoint_lane_press: false,
+            gesture: None,
             editor_line_drag: None,
-            outline_scrollbar_drag: false,
             secondary_outline: Default::default(),
-            secondary_outline_scrollbar_drag: false,
-            open_editors_scrollbar_drag: false,
-            timeline_scrollbar_drag: false,
-            deps_scrollbar_drag: false,
-            testing_scrollbar_drag: false,
-            graph_scrollbar_drag: false,
             welcome,
             ext_index_refresh,
             codeql_program: PathBuf::from("codeql"),
@@ -4510,7 +4492,6 @@ impl App {
             minimap_room: true,
             chrome_sent: std::collections::HashMap::new(),
             chrome_seen: std::collections::HashSet::new(),
-            minimap_drag: false,
             clipboard_reader: read_system_clipboard,
             is_relay_session: !cfg!(test) && std::env::var_os("CROFT_RELAY_KEY").is_some(),
             remote_launch: None,
@@ -4595,7 +4576,6 @@ impl App {
             trust_local_browser: false,
             sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             terminal_height: None,
-            splitter_drag: None,
             editor_seams: Vec::new(),
             editor_layout_area: Rect::default(),
             sidebar_splitter_x: None,
@@ -4829,6 +4809,7 @@ impl App {
             notifier: crate::notifications::Notifier::new(&loaded_prefs.notifications),
             host_accents: compile_host_accents(&loaded_prefs.host_accents),
             closed_terminals: Vec::new(),
+            ending_terminals: Vec::new(),
             closed_tabs: Vec::new(),
             file_finder: None,
             quick_open_range: None,
@@ -4852,6 +4833,8 @@ impl App {
             debug_compound: None,
             pending_debug_launch: None,
             input_run: None,
+            debug_setups: Vec::new(),
+            debug_tooling: std::sync::Arc::new(crate::dap::install::MachineTooling),
             debug_build: None,
             pending_attach: None,
             pending_test_debug: None,
@@ -5009,7 +4992,10 @@ impl App {
             tour_done: loaded_prefs.tour_done,
             welcome_tour_button: Rect::default(),
             gh_program: PathBuf::from("gh"),
+            gh_limit: code_scanning::CODE_SCAN_GH_LIMIT,
+            code_scan_asks: Vec::new(),
             dismiss_target: None,
+            code_scan_picker_root: None,
             sarif_locate_pending: None,
             sarif_download: None,
             sarif_fetch: fetch_sarif_source,
@@ -5462,17 +5448,6 @@ impl App {
         if self.terminal_find.is_some() && self.terminal_find_pane != self.active_terminal {
             self.close_terminal_find();
         }
-        self.tree.focused = self.focus == Pane::Tree && self.sidebar_view == SidebarView::Explorer;
-        self.search.focused = self.focus == Pane::Tree && self.sidebar_view == SidebarView::Search;
-        self.source_control.focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::SourceControl;
-        self.remote.focused = self.focus == Pane::Tree && self.sidebar_view == SidebarView::Remote;
-        self.run_debug.focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::RunDebug;
-        self.extensions.focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::Extensions;
-        self.testing.focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::Testing;
         self.editor.focused = self.focus == Pane::Editor;
         // Inactive groups are by definition NOT the focused editor group, so
         // their borders never light up even while the editor pane holds focus.
@@ -5508,62 +5483,15 @@ impl App {
             ed.diff_ws_default = self.diff_ws_default;
         }
         self.apply_view_prefs();
-        self.tree.focus_gradient = gradient;
-        self.tree.theme = self.theme;
-        self.search.focus_gradient = gradient;
-        self.search.theme = self.theme;
-        self.source_control.focus_gradient = gradient;
-        self.source_control.theme = self.theme;
         self.refresh_scm_repositories();
-        self.run_debug.focus_gradient = gradient;
-        self.run_debug.theme = self.theme;
-        self.codeql.focus_gradient = gradient;
-        self.codeql.theme = self.theme;
-        self.testing.focus_gradient = gradient;
-        self.testing.theme = self.theme;
-        let explorer_focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::Explorer;
-        self.outline.focus_gradient = gradient;
-        self.outline.theme = self.theme;
-        self.outline.focused = explorer_focused;
-        self.open_editors.focus_gradient = gradient;
-        self.open_editors.theme = self.theme;
-        self.open_editors.focused = explorer_focused;
-        self.timeline.focus_gradient = gradient;
-        self.timeline.theme = self.theme;
-        self.timeline.focused = explorer_focused;
-        self.agent_lane_panel.theme = self.theme;
-        self.agent_lane_panel.focused = explorer_focused;
-        self.commit_graph.focus_gradient = gradient;
-        self.commit_graph.theme = self.theme;
-        self.commit_graph.focused =
-            self.focus == Pane::Tree && self.sidebar_view == SidebarView::SourceControl;
-        self.dependencies.focus_gradient = gradient;
-        self.dependencies.theme = self.theme;
-        self.dependencies.focused = explorer_focused;
-        self.remote.focus_gradient = gradient;
-        self.remote.theme = self.theme;
-        self.extensions.theme = self.theme;
-        self.problems.focus_gradient = gradient;
-        self.problems.theme = self.theme;
-        self.problems.focused = self.focus == Pane::Terminal;
         self.problems.fix_glyph = match self.problems_fix_started {
             Some(t) => update_spinner_frame(t.elapsed().as_millis()),
             None => "",
         };
-        self.output.focus_gradient = gradient;
-        self.output.theme = self.theme;
-        self.output.focused = self.focus == Pane::Terminal;
         self.output.sync();
-        self.ports.focus_gradient = gradient;
-        self.ports.theme = self.theme;
-        self.ports.focused = self.focus == Pane::Terminal;
         for t in self.terminals.iter_mut() {
             t.show_timestamps = self.show_terminal_timestamps;
         }
-        self.captures.focus_gradient = gradient;
-        self.captures.theme = self.theme;
-        self.captures.focused = self.focus == Pane::Terminal;
         for t in self.terminals.iter_mut() {
             t.focus_gradient = gradient;
             t.theme = self.theme;
@@ -5804,7 +5732,7 @@ fn inlay_hints_on_in(
         .map_or(global, |off| !off)
 }
 
-use crate::widgets::terminal::cwd_is_observable;
+use crate::proc::info::cwd_is_observable;
 
 /// The cells of `r` that lie inside `buf`, row by row.
 fn cells_in(buf: &ratatui::buffer::Buffer, r: Rect) -> Vec<ratatui::buffer::Cell> {
@@ -5977,6 +5905,36 @@ const BEGIN_SYNCHRONIZED_UPDATE: &[u8] = b"\x1b[?2026h";
 const END_SYNCHRONIZED_UPDATE: &[u8] = b"\x1b[?2026l";
 
 type CroftTerminal = Terminal<CrosstermBackend<CountingWriter>>;
+
+/// Queue `sources` for an scp upload to `alias` as a drop on the Remote
+/// Explorer does, then run them as the main loop does, on a screen of a
+/// fixed size that asks the terminal nothing. For the saved record of every
+/// ssh, rsync and scp call (`src/remote/recorded_calls.rs`, #2062): the
+/// upload needs an app and croft's own screen, and neither leaves this
+/// module.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn run_scp_uploads_for_record(
+    workspace: PathBuf,
+    alias: &str,
+    sources: &[PathBuf],
+) -> Result<()> {
+    let mut app = App::new(workspace)?;
+    app.remote.targets = vec![crate::remote::RemoteTarget {
+        alias: alias.to_string(),
+        host_name: None,
+        user: None,
+    }];
+    app.remote.selected = 0;
+    app.import_paths_into_remote(sources);
+    let backend = CrosstermBackend::new(CountingWriter::new(stdout(), Default::default()));
+    let mut terminal: CroftTerminal = Terminal::with_options(
+        backend,
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+        },
+    )?;
+    remote_sessions::run_pending_scp_uploads(&mut app, &mut terminal)
+}
 
 pub fn run(
     root: PathBuf,
@@ -6291,6 +6249,9 @@ pub fn run(
     result?;
     if app.drop_to_local {
         crate::widgets::editor::delete_own_gunzip_copies();
+        // `exit` skips dropping the app: finish ending the panes already
+        // closed, or a shell that ignores hang-up outlives croft (#2831).
+        app.wait_for_ending_terminals();
         std::process::exit(crate::remote::DROP_TO_LOCAL_EXIT_CODE);
     }
     // A background self-update landed: serialize the session and replace
@@ -6326,6 +6287,10 @@ pub fn run(
             .arg(&session_path);
         // The relaunched croft reopens each archive from the saved session.
         crate::widgets::editor::delete_own_gunzip_copies();
+        // Replacing the process skips dropping the app too. Only the panes
+        // already closed are waited for: the live ones stay, and a hosted
+        // pane is found again by the relaunched croft (#2831).
+        app.wait_for_ending_terminals();
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

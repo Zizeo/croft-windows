@@ -429,7 +429,7 @@ impl App {
     fn start_review_submit(&mut self, root: PathBuf, job: crate::review_ops::Job, status: &str) {
         let program = self.review_gh.clone();
         let submit = crate::jobs::Job::spawn("review-submit", crate::jobs::Start::Now, move || {
-            crate::review_ops::run(&program, &root, job)
+            crate::review_ops::run(&program, &root, job, crate::pr_review::GH_TIMEOUT)
         });
         match submit {
             Ok(submit) => {
@@ -831,38 +831,26 @@ impl App {
         {
             return Some(number.clone());
         }
-        let out = bounded_output(
-            std::process::Command::new(&self.review_gh)
-                .args(["pr", "view", "--json", "number", "--jq", ".number"])
-                .current_dir(root),
-            std::time::Duration::from_secs(5),
-        );
-        let number = match out {
-            Some((status, stdout)) if status.success() => {
-                String::from_utf8_lossy(&stdout).trim().to_string()
-            }
+        let out = crate::gh::Client::new(&self.review_gh, root, std::time::Duration::from_secs(5))
+            .run(&["pr", "view", "--json", "number", "--jq", ".number"]);
+        // Only a number is a PR to comment on: any other answer, however
+        // gh came to give it, is none.
+        let answer = out.and_then(|stdout| {
+            std::str::from_utf8(&stdout)
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .map(|n| n.to_string())
+                .ok_or_else(|| crate::gh::Error::NoAnswer(String::from("not a PR number")))
+        });
+        let number = match answer {
+            Ok(number) => number,
             // A gh that is missing or signed out says how to fix it, as the
             // review tab does (#917), not that the branch has no PR.
-            failed => {
-                let why = match failed {
-                    Some((status, _)) => {
-                        crate::gh::signed_out(status).then(|| String::from(crate::gh::SIGNED_OUT))
-                    }
-                    // No output: gh did not start, or ran past the budget.
-                    None => {
-                        let mut probe = std::process::Command::new(&self.review_gh);
-                        probe
-                            .arg("--version")
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null());
-                        crate::review_ops::retry_while_busy(
-                            || probe.status(),
-                            |r| r.as_ref().is_err_and(crate::review_ops::text_file_busy),
-                        )
-                        .err()
-                        .map(|e| crate::gh::spawn_error(&e, Some(root)))
-                    }
+            Err(e) => {
+                let why = match e {
+                    crate::gh::Error::Start(why) => Some(why),
+                    crate::gh::Error::SignedOut => Some(String::from(crate::gh::SIGNED_OUT)),
+                    crate::gh::Error::NoAnswer(_) | crate::gh::Error::Refused { .. } => None,
                 };
                 self.status = match why {
                     Some(why) => format!("Could not find this branch's PR: {why}"),
@@ -1777,85 +1765,5 @@ impl App {
             PrGhJob::Log { name: check.name },
             crate::pr_review::log_args(run, job),
         );
-    }
-
-    /// Run `gh` with `args` in the active workspace root. Its stdout, or
-    /// the first line of what it said went wrong: GitHub's own message when
-    /// the API sent one, else gh's; or that gh is missing or signed out.
-    pub(super) fn run_gh(&self, args: &[String]) -> Result<String, String> {
-        let root = self.active_workspace_root();
-        let mut cmd = std::process::Command::new(&self.gh_program);
-        cmd.args(args).current_dir(&root);
-        let out = crate::review_ops::output_retrying_busy(&mut cmd)
-            .map_err(|e| crate::gh::spawn_error(&e, Some(root.as_path())))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        if out.status.success() {
-            return Ok(stdout);
-        }
-        if crate::gh::signed_out(out.status) {
-            return Err(String::from(crate::gh::SIGNED_OUT));
-        }
-        let api_message = serde_json::from_str::<serde_json::Value>(&stdout)
-            .ok()
-            .and_then(|v| v.get("message")?.as_str().map(str::to_string));
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let first = |s: &str| s.trim().lines().next().map(str::to_string);
-        Err(api_message
-            .or_else(|| {
-                let s = stderr.trim();
-                serde_json::from_str::<serde_json::Value>(s)
-                    .ok()
-                    .and_then(|v| v.get("message")?.as_str().map(str::to_string))
-                    .or_else(|| first(s))
-            })
-            .unwrap_or_else(|| String::from("gh failed")))
-    }
-}
-
-/// Run `cmd` for at most `budget`, collecting stdout; None when it could not
-/// start or ran out of time (it is then killed and reaped). For the few
-/// short commands that still run on the UI thread. A program just written,
-/// such as a freshly installed `gh`, is waited out while it is "Text file
-/// busy" (#2422), as croft's other `gh` calls do, and that wait comes out of
-/// the same budget.
-pub(super) fn bounded_output(
-    cmd: &mut std::process::Command,
-    budget: std::time::Duration,
-) -> Option<(std::process::ExitStatus, Vec<u8>)> {
-    use std::io::Read;
-    let deadline = std::time::Instant::now() + budget;
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = crate::review_ops::retry_while_busy(
-        || cmd.spawn(),
-        |r| {
-            r.as_ref().is_err_and(crate::review_ops::text_file_busy)
-                && std::time::Instant::now() < deadline
-        },
-    )
-    .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    let bytes = rx
-        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-        .ok();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return bytes.map(|b| (status, b)),
-            Ok(None) if bytes.is_some() && std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
     }
 }

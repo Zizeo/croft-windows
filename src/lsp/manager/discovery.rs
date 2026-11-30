@@ -189,8 +189,10 @@ pub(super) fn report_missing_servers_once(lang: Language, note: &str) {
     crate::lsp::install::set_status(note);
 }
 
+/// Whether `cmd` is a program on croft's PATH, by [`crate::proc::find`]'s
+/// rule.
 pub(crate) fn is_on_path(cmd: &str) -> bool {
-    crate::platform::env::resolve_on_path(cmd).is_some()
+    crate::proc::find::on_path(cmd).is_some()
 }
 
 /// Resolve `cmd` against `PATH` to a spawnable command string: on Unix the
@@ -204,14 +206,14 @@ pub(crate) fn resolve_command_on_path(cmd: &str) -> Option<String> {
     }
     #[cfg(windows)]
     {
-        crate::platform::env::resolve_on_path(cmd).map(|p| p.to_string_lossy().into_owned())
+        crate::proc::find::on_path(cmd).map(|p| p.to_string_lossy().into_owned())
     }
 }
 
 /// True when `path` is a regular file with at least one execute bit set. On
 /// non-unix any existing file counts (no mode bits to inspect).
 pub(crate) fn is_executable_file(path: &Path) -> bool {
-    crate::platform::env::is_executable_file(path)
+    crate::proc::find::runnable(path)
 }
 
 /// Toolchain `bin` dirs that a GUI or stripped launch drops because login-shell
@@ -248,12 +250,6 @@ pub(super) fn toolchain_fallback_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Absolute path to `cmd` in the first `dirs` entry that holds an executable
-/// file of that name, or `None`.
-pub(super) fn find_executable_in(cmd: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    crate::platform::env::find_executable_in(cmd, dirs)
-}
-
 /// Resolve a PATH-only server (no managed provision) to a spawnable
 /// `(config, extra_path)` pair, or `None` to skip it. When `on_path` the
 /// bare command spawns on Unix (or resolved with extension on Windows);
@@ -274,7 +270,7 @@ pub(super) fn resolve_path_only(
         }
         return Some((resolved, Vec::new()));
     }
-    let abs = find_executable_in(&config.command, fallback_dirs)?;
+    let abs = crate::proc::find::first_in(&config.command, fallback_dirs)?;
     let extra = abs.parent().map(Path::to_path_buf).into_iter().collect();
     let mut resolved = config.clone();
     resolved.command = abs.to_string_lossy().into_owned();
@@ -372,7 +368,7 @@ pub(super) fn command_path(command: &str) -> Option<PathBuf> {
         }
         return None;
     }
-    crate::platform::env::resolve_on_path(command)
+    crate::proc::find::on_path(command)
 }
 
 #[cfg(windows)]

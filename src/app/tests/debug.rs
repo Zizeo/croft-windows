@@ -4363,6 +4363,37 @@ fn removing_from_the_list_drops_the_breakpoint_and_its_condition() {
     assert_eq!(app.run_debug.breakpoints.len(), 2, "the list follows");
 }
 
+/// #2753: two clicks on the BREAKPOINTS list's `✕`, read in one burst: the
+/// second removes the breakpoint its `✕` was drawn for, not the one the
+/// first removal moved up into its place.
+#[test]
+fn two_remove_clicks_in_one_burst_remove_the_two_breakpoints_clicked() {
+    let (_tmp, mut app, a, b) = app_with_breakpoints();
+    app.set_sidebar_view(SidebarView::RunDebug);
+    app.sync_breakpoint_list();
+    let term = draw_terminal(&mut app, 100, 40);
+    let buf = term.backend().buffer();
+    let remove_cell = |label: &str| {
+        let (_, y) = find_painted(&term, label, 0..100).unwrap_or_else(|| panic!("{label} drawn"));
+        let x = (0..100)
+            .find(|&x| buf[(x, y)].symbol() == "\u{2715}")
+            .unwrap_or_else(|| panic!("{label}'s remove button drawn"));
+        (x, y)
+    };
+    let (first, second) = (remove_cell("a.rs:1"), remove_cell("a.rs:3"));
+    left_click(&mut app, first.0, first.1);
+    left_click(&mut app, second.0, second.1);
+    assert!(
+        !app.editor.breakpoints.contains_key(&a),
+        "a.rs:1 and a.rs:3 are gone: {:?}",
+        app.editor.breakpoints
+    );
+    assert!(
+        app.editor.breakpoints[&b].contains(&4),
+        "b.rs:4 was never clicked"
+    );
+}
+
 #[test]
 fn clicking_a_breakpoint_opens_its_file_at_the_line() {
     // Line 1 of a three-line file: a jump one row off lands on a different
@@ -6420,4 +6451,622 @@ fn cargo_launches_queue_per_compound_member_and_stop_drops_them() {
     assert!(app.status.contains("building A, B"), "{}", app.status);
     app.debug_stop_by_user();
     assert!(app.pending_cargo_launches.is_empty());
+}
+
+/// Press `code` with no modifiers in the Run and Debug side bar.
+fn press_in_run_debug(app: &mut App, code: KeyCode) {
+    app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
+}
+
+/// #2748: paused in a real session, the keyboard reaches a variable's
+/// menu: Tab hands the rows the keys, the arrows walk to `payload`, past
+/// the section headers, and Show Context Menu opens the menu a right-click
+/// on the row opens, whose Add to Watch then runs from the keys.
+#[test]
+fn the_keyboard_walks_to_a_variable_and_adds_it_to_watch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) else {
+        return;
+    };
+    app.sidebar_view = SidebarView::RunDebug;
+    app.show_tree = true;
+    app.focus_pane(Pane::Tree);
+    draw(&mut app, 120, 40);
+    let payload = debug_row_index(&app, "payload").unwrap();
+    press_in_run_debug(&mut app, KeyCode::Tab);
+    let first = app
+        .run_debug
+        .row_cursor
+        .expect("Tab hands the rows the keys");
+    assert!(!matches!(
+        app.run_debug.debug_rows[first].kind,
+        crate::widgets::run_debug::DebugRowKind::Header { .. }
+    ));
+    while app.run_debug.row_cursor != Some(payload) {
+        let before = app.run_debug.row_cursor;
+        press_in_run_debug(&mut app, KeyCode::Down);
+        assert_ne!(app.run_debug.row_cursor, before, "Down moves on to payload");
+    }
+    app.handle_key(key(KeyCode::F(10), KeyModifiers::SHIFT))
+        .unwrap();
+    let menu = app
+        .context_menu
+        .as_ref()
+        .expect("Shift+F10 opens the row's menu");
+    let labels: Vec<String> = menu
+        .items
+        .iter()
+        .filter_map(|e| match e {
+            MenuEntry::Item { label, .. } => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["Copy Value", "Copy as Expression", "Add to Watch"]);
+    press_in_run_debug(&mut app, KeyCode::Down);
+    press_in_run_debug(&mut app, KeyCode::Down);
+    press_in_run_debug(&mut app, KeyCode::Enter);
+    assert_eq!(app.watch_exprs, ["payload"]);
+}
+
+/// Debug rows standing in for a paused session's (#2748): two section
+/// headers around a frame, a scope and two variables, then a watch, the
+/// add row and a breakpoint.
+fn app_with_debug_rows(root: &Path) -> App {
+    use crate::widgets::run_debug::{DebugRow, DebugRowKind};
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.sidebar_view = SidebarView::RunDebug;
+    app.show_tree = true;
+    app.focus_pane(Pane::Tree);
+    let row = |indent, kind| DebugRow { indent, kind };
+    let variable = |name: &str| DebugRowKind::Variable {
+        reference: 0,
+        expandable: false,
+        expanded: false,
+        name: name.into(),
+        value: "1".into(),
+        type_name: "int".into(),
+        evaluate_name: Some(name.into()),
+    };
+    let file = root.join("s.py");
+    std::fs::write(&file, "a = 1\nb = 2\n").unwrap();
+    app.editor.breakpoints.entry(file).or_default().insert(2);
+    app.sync_breakpoint_list();
+    app.watch_exprs = vec![String::from("a + b")];
+    app.run_debug.debug_active = true;
+    app.run_debug.debug_rows = vec![
+        row(
+            0,
+            DebugRowKind::Header {
+                title: "CALL STACK".into(),
+            },
+        ),
+        row(
+            1,
+            DebugRowKind::Frame {
+                id: 1,
+                selected: true,
+                name: "main".into(),
+                location: "s.py:2".into(),
+            },
+        ),
+        row(
+            0,
+            DebugRowKind::Header {
+                title: "VARIABLES".into(),
+            },
+        ),
+        row(
+            1,
+            DebugRowKind::Scope {
+                name: "Locals".into(),
+                index: 0,
+                open: None,
+            },
+        ),
+        row(2, variable("a")),
+        row(2, variable("b")),
+        row(
+            0,
+            DebugRowKind::Header {
+                title: "WATCH".into(),
+            },
+        ),
+        row(
+            1,
+            DebugRowKind::Watch {
+                index: 0,
+                expression: "a + b".into(),
+                value: "3".into(),
+                available: true,
+                changed: false,
+                pending: false,
+            },
+        ),
+        row(1, DebugRowKind::WatchAdd),
+        row(
+            0,
+            DebugRowKind::Header {
+                title: "BREAKPOINTS".into(),
+            },
+        ),
+        row(
+            1,
+            DebugRowKind::Breakpoint {
+                index: 0,
+                path: root.join("s.py"),
+                line: 2,
+            },
+        ),
+    ];
+    draw(&mut app, 120, 40);
+    app
+}
+
+/// #2748: the debug rows' own keys. Tab and Shift+Tab enter at the first
+/// and last row, the arrows, Home and End skip the section headers, Left
+/// steps up to the row a variable sits under, and Esc, Tab or typing give
+/// the prompt the keys back, the typing landing in it.
+#[test]
+fn the_debug_rows_move_past_their_headers_and_hand_the_keys_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_debug_rows(tmp.path());
+    let cursor = |app: &App| app.run_debug.row_cursor;
+    assert_eq!(cursor(&app), None, "the prompt has the keys at first");
+    press_in_run_debug(&mut app, KeyCode::Tab);
+    assert_eq!(cursor(&app), Some(1), "Tab: the frame, under its header");
+    press_in_run_debug(&mut app, KeyCode::Down);
+    assert_eq!(cursor(&app), Some(3), "Down skips the VARIABLES header");
+    press_in_run_debug(&mut app, KeyCode::Down);
+    press_in_run_debug(&mut app, KeyCode::Down);
+    assert_eq!(cursor(&app), Some(5));
+    press_in_run_debug(&mut app, KeyCode::Left);
+    assert_eq!(cursor(&app), Some(3), "Left: the scope `b` sits under");
+    press_in_run_debug(&mut app, KeyCode::End);
+    assert_eq!(cursor(&app), Some(10), "End: the breakpoint");
+    press_in_run_debug(&mut app, KeyCode::Up);
+    assert_eq!(cursor(&app), Some(8), "Up skips the BREAKPOINTS header");
+    press_in_run_debug(&mut app, KeyCode::Home);
+    assert_eq!(cursor(&app), Some(1));
+    press_in_run_debug(&mut app, KeyCode::Up);
+    assert_eq!(cursor(&app), Some(1), "the first row stays put");
+    press_in_run_debug(&mut app, KeyCode::Esc);
+    assert_eq!(cursor(&app), None, "Esc: back to the prompt");
+    assert!(app.sidebar_view == SidebarView::RunDebug, "the view stays");
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(cursor(&app), Some(10), "Shift+Tab enters at the last row");
+    press_in_run_debug(&mut app, KeyCode::Char('x'));
+    assert_eq!(cursor(&app), None, "typing goes to the prompt");
+    assert_eq!(app.run_debug.repl_input, "x");
+}
+
+/// #2748: Delete on a watch stops watching it, and on a breakpoint removes
+/// it, as the rows' `✕` do.
+#[test]
+fn delete_on_a_debug_row_removes_its_watch_or_breakpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_debug_rows(tmp.path());
+    press_in_run_debug(&mut app, KeyCode::Tab);
+    app.run_debug.row_cursor = Some(7);
+    press_in_run_debug(&mut app, KeyCode::Delete);
+    assert!(app.watch_exprs.is_empty(), "the watch is gone");
+    let mut app = app_with_debug_rows(tmp.path());
+    press_in_run_debug(&mut app, KeyCode::BackTab);
+    assert_eq!(app.run_debug.row_cursor, Some(10));
+    press_in_run_debug(&mut app, KeyCode::Delete);
+    assert!(app.editor.breakpoints.is_empty(), "the breakpoint is gone");
+}
+
+/// #2748: Backspace on a row is an edit of what is typed, never a removal:
+/// it goes to the prompt, and the watch stays. A click on the prompt gives
+/// it the keys back too, so Backspace and Enter edit and run what is typed.
+#[test]
+fn backspace_and_a_prompt_click_go_to_the_prompt_not_the_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_debug_rows(tmp.path());
+    app.run_debug.repl_input = String::from("ab");
+    press_in_run_debug(&mut app, KeyCode::Tab);
+    app.run_debug.row_cursor = Some(7);
+    press_in_run_debug(&mut app, KeyCode::Backspace);
+    assert_eq!(app.watch_exprs, ["a + b"], "the watch stays");
+    assert_eq!(app.run_debug.row_cursor, None);
+    assert_eq!(app.run_debug.repl_input, "a", "Backspace edited the prompt");
+    press_in_run_debug(&mut app, KeyCode::Tab);
+    assert!(app.run_debug.row_cursor.is_some());
+    let area = app.run_debug.last_prompt_area;
+    left_click(&mut app, area.x + 3, area.y);
+    assert_eq!(app.run_debug.row_cursor, None, "the prompt has the keys");
+}
+
+/// #2748: a click on a row puts the keyboard there too, as in VS Code.
+#[test]
+fn a_click_on_a_debug_row_puts_the_keyboard_on_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) else {
+        return;
+    };
+    app.sidebar_view = SidebarView::RunDebug;
+    app.show_tree = true;
+    app.focus_pane(Pane::Tree);
+    draw(&mut app, 120, 40);
+    let payload = debug_row_index(&app, "payload").unwrap();
+    let y = (0..40)
+        .find(|&y| app.run_debug.debug_row_at(y) == Some(payload))
+        .expect("payload's row is drawn");
+    let x = app.run_debug.last_area.x + 3;
+    left_click(&mut app, x, y);
+    assert_eq!(app.run_debug.row_cursor, Some(payload));
+}
+
+/// A stand-in for the debugger tooling (#2803): nothing is ready until a
+/// launch has it prepared, and preparing waits until the test lets it go,
+/// then makes `will_be` ready, or fails with `fail`.
+struct HeldTooling {
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    ready: std::sync::Mutex<Option<crate::dap::install::Ready>>,
+    will_be: crate::dap::install::Ready,
+    fail: Option<String>,
+    prepared: std::sync::atomic::AtomicUsize,
+    /// Looks ready as soon as preparing starts, before it is done, as the
+    /// debug venv's `python` is there before debugpy is installed.
+    looks_ready_early: std::sync::atomic::AtomicBool,
+}
+
+impl crate::dap::install::DebugTooling for HeldTooling {
+    fn ready(&self, _: crate::dap::install::Tooling) -> Option<crate::dap::install::Ready> {
+        self.ready.lock().unwrap().clone()
+    }
+
+    fn prepare(&self, _: crate::dap::install::Tooling) -> Result<(), String> {
+        if self
+            .looks_ready_early
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            *self.ready.lock().unwrap() = Some(self.will_be.clone());
+        }
+        self.prepared
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.release.lock().unwrap().recv();
+        if let Some(why) = &self.fail {
+            return Err(why.clone());
+        }
+        *self.ready.lock().unwrap() = Some(self.will_be.clone());
+        Ok(())
+    }
+}
+
+/// An app with `name` open in a fresh folder and the debugger tooling held
+/// by a [`HeldTooling`]; the sender lets its preparing go.
+fn app_with_held_tooling(
+    name: &str,
+    will_be: impl FnOnce(&Path) -> crate::dap::install::Ready,
+    fail: Option<&str>,
+) -> (
+    tempfile::TempDir,
+    App,
+    std::sync::Arc<HeldTooling>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join(name);
+    std::fs::write(&file, "print('hi')\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tooling = std::sync::Arc::new(HeldTooling {
+        release: std::sync::Mutex::new(rx),
+        ready: std::sync::Mutex::new(None),
+        will_be: will_be(&root),
+        fail: fail.map(String::from),
+        prepared: std::sync::atomic::AtomicUsize::new(0),
+        looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+    });
+    app.debug_tooling = tooling.clone();
+    (tmp, app, tooling, tx)
+}
+
+/// Poll the debugger setups until one settles.
+fn settle_debug_setup(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !app.poll_debug_setups() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the debugger setup never settled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// #2803: F5 on a Python file whose debugger is not set up yet returns at
+/// once, saying it is setting the debugger up, and the session starts when
+/// the setup job answers. A second F5 meanwhile waits on the same job.
+#[test]
+fn a_python_debug_launch_waits_for_its_debugger_off_the_ui_thread() {
+    let (_tmp, mut app, tooling, release) = app_with_held_tooling(
+        "main.py",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    app.start_debug_session();
+    assert_eq!(app.status, "Setting up the Python debugger…");
+    assert!(app.debug_sessions.is_empty());
+    app.start_debug_session();
+    assert_eq!(app.status, "Setting up the Python debugger…");
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert_eq!(
+        tooling.prepared.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "both launches waited on one setup"
+    );
+    // The launch ran once its venv was ready: the stand-in interpreter does
+    // not exist, so starting the adapter is what fails.
+    assert!(
+        app.status.starts_with("Failed to start debugger"),
+        "{}",
+        app.status
+    );
+}
+
+/// A compound whose runnable member waits for its debugger to be set up
+/// still names the member it skipped for its own preLaunchTask, as the line
+/// for a set that started does: the waiting line said only that it was
+/// setting the debugger up (#2803 review, found by CI, which has no Python
+/// debugger set up).
+#[test]
+fn a_compound_waiting_for_its_debugger_still_names_the_member_it_skipped() {
+    let (_tmp, mut app, _tooling, release) = app_with_held_tooling(
+        "s.py",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    let root = app.workspace_root().to_path_buf();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        r#"{ "configurations": [
+            { "name": "Server", "type": "python", "request": "launch", "program": "s.py" },
+            { "name": "Client", "type": "python", "request": "launch", "program": "c.py",
+              "preLaunchTask": "build-client" }
+        ],
+        "compounds": [
+            { "name": "Pair", "configurations": ["Server", "Client"] }
+        ]}"#,
+    )
+    .unwrap();
+    app.open_debug_config_picker();
+    let row = app
+        .list_picker
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .position(|r| r.label.starts_with("Pair"))
+        .expect("the compound is listed");
+    app.list_picker.as_mut().unwrap().selected = row;
+    app.confirm_list_picker();
+    let feedback = app.run_debug.feedback.clone().unwrap_or_default();
+    for (what, line) in [("feedback", &feedback), ("status", &app.status)] {
+        assert!(
+            line.contains("setting up the debugger for Server"),
+            "staging: Server waits for its debugger ({what}): {line}"
+        );
+        assert!(
+            line.contains("Client") && line.contains("preLaunchTask"),
+            "the skipped member is named ({what}): {line}"
+        );
+    }
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+}
+
+/// #2803: Stop while a launch waits for its debugger drops the launch; the
+/// setup still finishes, for the next F5.
+#[test]
+fn stopping_drops_a_launch_waiting_for_its_debugger() {
+    let (_tmp, mut app, _tooling, release) = app_with_held_tooling(
+        "main.py",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    app.start_debug_session();
+    app.debug_stop_by_user();
+    app.status.clear();
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert_eq!(app.status, "", "nothing launched after Stop");
+}
+
+/// #2803: a JavaScript debugger that cannot be set up says why once the
+/// job answers, and F5 never waited for it.
+#[test]
+fn a_js_debug_launch_says_why_its_debugger_could_not_be_set_up() {
+    let (_tmp, mut app, _tooling, release) = app_with_held_tooling(
+        "main.js",
+        |root| crate::dap::install::Ready::Js {
+            node: String::from("node"),
+            server: root.join("dapDebugServer.js"),
+        },
+        Some("Debugger setup failed: offline"),
+    );
+    app.start_debug_session();
+    assert_eq!(app.status, "Setting up the JavaScript debugger…");
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert_eq!(app.status, "Debugger setup failed: offline");
+    assert!(app.run_debug.feedback_is_error);
+}
+
+/// Wait until the held tooling's preparing has started.
+fn preparing_started(tooling: &HeldTooling) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tooling.prepared.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "preparing never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// #2803 review: a debugger that looks ready while its setup still runs
+/// (the venv's `python` is there, debugpy not yet) is not taken: a second
+/// F5 then waits on the same setup, says so, and the launch starts once,
+/// when the setup is done.
+#[test]
+fn a_second_launch_waits_while_its_debugger_is_still_being_set_up() {
+    let (_tmp, mut app, tooling, release) = app_with_held_tooling(
+        "main.py",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    tooling
+        .looks_ready_early
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    app.start_debug_session();
+    preparing_started(&tooling);
+    app.status.clear();
+    app.start_debug_session();
+    assert_eq!(
+        app.status, "Setting up the Python debugger…",
+        "the second F5 waits for the setup, and says so"
+    );
+    assert_eq!(app.parked_setup_launches(), 1);
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert!(
+        app.status.starts_with("Failed to start debugger"),
+        "the launch ran once the setup was done: {}",
+        app.status
+    );
+}
+
+/// #2803 review: Debug Test is a newer launch, so one still waiting for
+/// its debugger is dropped rather than started later in its place.
+#[test]
+fn debug_test_drops_a_launch_waiting_for_its_debugger() {
+    let (tmp, mut app, _tooling, release) = app_with_held_tooling(
+        "main.js",
+        |root| crate::dap::install::Ready::Js {
+            node: String::from("node"),
+            server: root.join("dapDebugServer.js"),
+        },
+        None,
+    );
+    app.start_debug_session();
+    assert_eq!(app.parked_setup_launches(), 1);
+    let notes = tmp.path().canonicalize().unwrap().join("notes.txt");
+    std::fs::write(&notes, "").unwrap();
+    app.editor.open_pinned(&notes).unwrap();
+    app.debug_named_test_now(String::from("test_adds"));
+    assert_eq!(
+        app.parked_setup_launches(),
+        0,
+        "the older launch no longer waits to replace the test"
+    );
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert!(app.debug_sessions.is_empty(), "nothing older started");
+}
+
+/// #2803 review: a launch waiting for its debugger was asked for in the
+/// workspace it was made in; switching workspaces drops it.
+#[test]
+fn switching_workspace_drops_a_launch_waiting_for_its_debugger() {
+    let (_tmp, mut app, _tooling, _release) = app_with_held_tooling(
+        "main.py",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    app.start_debug_session();
+    assert_eq!(app.parked_setup_launches(), 1);
+    let other = tempfile::tempdir().unwrap();
+    app.change_workspace_root(other.path().to_path_buf());
+    assert_eq!(app.parked_setup_launches(), 0);
+}
+
+/// A compound of two Python members, both waiting for the debugger, with
+/// `stop_all` as given, and a member `A` already running that ends at once.
+#[cfg(unix)]
+fn compound_with_members_waiting_for_setup(
+    stop_all: bool,
+) -> (tempfile::TempDir, App, std::sync::mpsc::Sender<()>) {
+    let (tmp, mut app, _tooling, release) = app_with_held_tooling(
+        "s.py",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        format!(
+            r#"{{"version":"0.2.0","configurations":[
+                {{"name":"P1","type":"python","request":"launch","program":"s.py"}},
+                {{"name":"P2","type":"python","request":"launch","program":"s.py"}}],
+              "compounds":[{{"name":"Set","configurations":["P1","P2"],"stopAll":{stop_all}}}]}}"#
+        ),
+    )
+    .unwrap();
+    let compound = crate::dap::configs::discover_compounds(&root)
+        .into_iter()
+        .find(|c| c.name == "Set")
+        .expect("the compound parses");
+    app.launch_compound(&compound);
+    assert_eq!(app.parked_setup_launches(), 2, "{}", app.status);
+    app.debug_sessions.push("A", stub_member(true));
+    app.debug_sessions.focus(0);
+    poll_until_shrinks(&mut app, 1);
+    (tmp, app, release)
+}
+
+/// #2803 review: with `stopAll`, a member ending stops the members still
+/// waiting for their debugger too: they never start after it.
+#[cfg(unix)]
+#[test]
+fn stop_all_stops_members_still_waiting_for_their_debugger() {
+    let (_tmp, mut app, release) = compound_with_members_waiting_for_setup(true);
+    assert_eq!(app.parked_setup_launches(), 0);
+    assert_eq!(
+        app.status,
+        "A ended — stopAll stopped the rest of the compound"
+    );
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert!(app.debug_sessions.is_empty(), "no member started after");
+}
+
+/// #2803 review: without `stopAll`, a member ending while the rest wait for
+/// their debugger does not end the set: they still start.
+#[cfg(unix)]
+#[test]
+fn a_member_ending_while_the_rest_wait_for_their_debugger_keeps_the_set() {
+    let (_tmp, app, _release) = compound_with_members_waiting_for_setup(false);
+    assert_eq!(app.parked_setup_launches(), 2, "the rest still wait");
+    assert_eq!(
+        app.status,
+        "A ended — the rest start when their debugger is set up · Shift+F5 stops all"
+    );
+}
+
+/// #2808: the interpreter F5 runs a program under passes over a `python3`
+/// on PATH that cannot run, for the next folder's.
+#[cfg(unix)]
+#[test]
+fn the_debuggee_python_passes_over_a_python3_that_cannot_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let (first, second) = (tmp.path().join("a"), tmp.path().join("b"));
+    for (dir, mode) in [(&first, 0o644), (&second, 0o755)] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("python3"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(dir.join("python3"), std::fs::Permissions::from_mode(mode))
+            .unwrap();
+    }
+    let path = std::env::join_paths([&first, &second]).unwrap();
+    assert_eq!(
+        super::debuggee_python(tmp.path(), tmp.path(), Some(&path)),
+        Some(second.join("python3"))
+    );
 }

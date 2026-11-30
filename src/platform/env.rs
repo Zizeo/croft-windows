@@ -252,6 +252,7 @@ pub fn executable_in_dir(dir: &Path, cmd: &str) -> Option<PathBuf> {
 }
 
 /// Find the first executable matching `cmd` across `dirs`.
+#[allow(dead_code)]
 pub fn find_executable_in(cmd: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().find_map(|dir| executable_in_dir(dir, cmd))
 }
@@ -300,6 +301,7 @@ pub fn venv_python_in(venv_dir: &Path) -> Option<PathBuf> {
 /// Locate the Go Delve debugger binary (`dlv` / `dlv.exe`) in Delve's own
 /// resolution order: `PATH`, `GOBIN`, `GOPATH/bin` (default `~/go/bin`), then
 /// croft's `~/.croft/servers/go` directory.
+#[allow(dead_code)]
 pub fn find_dlv_in(
     path_env: Option<&std::ffi::OsStr>,
     gobin: Option<&Path>,
@@ -357,6 +359,7 @@ pub fn lldb_dap_rank(name: &str) -> Option<i64> {
 /// Scan `path_var` entries for the highest-ranked executable matching
 /// `lldb-dap` / `lldb-dap-NN` / `lldb-vscode[-NN]`. Earlier `PATH` entries win
 /// ties.
+#[allow(dead_code)]
 pub fn find_lldb_dap_on_path(path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let path_var = path_var?;
     let mut best: Option<(i64, PathBuf)> = None;

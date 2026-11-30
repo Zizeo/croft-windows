@@ -614,7 +614,7 @@ fn the_selected_activity_icon_is_visible_on_the_light_theme() {
 fn croft_loch_activity_icons_rest_muted_hover_to_text_and_tint_their_badge() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, _) = app_with_unsaved_file(tmp.path());
-    let t = crate::widgets::surface::tones(app.theme).expect("Croft Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Croft Loch is the default");
     let backend = ratatui::backend::TestBackend::new(120, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|frame| app.render(frame)).unwrap();
@@ -776,7 +776,7 @@ fn dragging_sidebar_splitter_resizes_sidebar() {
         row: 5,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.splitter_drag, Some(SplitterDrag::Sidebar));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
     // Drag right by 10 cells: column 46 -> sidebar should grow to 42.
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
@@ -792,7 +792,40 @@ fn dragging_sidebar_splitter_resizes_sidebar() {
         row: 5,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(app.splitter_drag.is_none());
+    assert!(!matches!(app.gesture, Some(Gesture::Splitter(_))));
+}
+
+/// A release croft never receives (the button let go outside the window,
+/// or a terminal that drops it) must not leave that drag live: the next
+/// press starts a new gesture. Here a side-bar splitter press loses its
+/// release, then a drag in the editor's text selects text and leaves the
+/// side bar's width alone. Before, every later drag kept resizing the side
+/// bar until a release arrived.
+#[test]
+fn a_press_after_a_lost_release_starts_a_new_gesture() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut app, _tmp, _f) = app_with_painted_file("alpha beta gamma delta\nsecond line\n");
+    let seam = app
+        .sidebar_splitter_x
+        .expect("the side bar is shown, so its splitter is drawn");
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), seam, 5));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
+    // The release of that press never arrives.
+    let width = app.sidebar_width;
+    let x = app.editor.last_inner.x + app.editor.last_gutter_width + 1;
+    let y = app.editor.last_inner.y;
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x + 6, y));
+    assert_eq!(
+        app.sidebar_width, width,
+        "the drag after a new press is the new press's, not the lost splitter drag's"
+    );
+    assert!(
+        app.editor.selection.is_some(),
+        "the drag in the text selects text"
+    );
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x + 6, y));
+    assert!(!matches!(app.gesture, Some(Gesture::Splitter(_))));
 }
 
 #[test]
@@ -812,7 +845,7 @@ fn sidebar_drag_grabs_one_column_left_of_seam() {
         row: 5,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.splitter_drag, Some(SplitterDrag::Sidebar));
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
 }
 
 #[test]
@@ -1165,6 +1198,59 @@ fn the_output_view_renders_a_pushed_channel_line() {
     );
 }
 
+/// OUTPUT's clear empties the log on screen (#2861), not only the bus
+/// behind it: the click moves no focus, and the view used to refresh only
+/// when focus moved, so the cleared lines stayed up.
+#[test]
+fn clicking_output_clear_empties_the_shown_log() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The bus is process-wide, so the channel carries a name no other test
+    // uses.
+    let channel = "Clear 2861";
+    for i in 0..3 {
+        crate::output::push(
+            channel,
+            crate::output::OutputLevel::Info,
+            &format!("cleared line {i}"),
+        );
+    }
+    app.output.sync();
+    assert!(app.output.select_by_name(channel));
+    app.bottom_panel_tab = BottomPanelTab::Output;
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let area = app.output.last_area;
+    let shown = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+        let buf = term.backend().buffer();
+        (area.y..area.bottom())
+            .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect::<String>()
+    };
+    assert!(shown(&term).contains("cleared line 2"), "{}", shown(&term));
+    // The toolbar's "clear" token, found by its cells on the header row.
+    let header: Vec<String> = {
+        let buf = term.backend().buffer();
+        (area.x..area.right())
+            .map(|x| buf[(x, area.y)].symbol().to_string())
+            .collect()
+    };
+    let at = (0..header.len().saturating_sub(5))
+        .find(|&i| header[i..i + 5].concat() == "clear")
+        .expect("the toolbar draws its clear button") as u16;
+    let (x, y) = (area.x + at + 1, area.y);
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        !shown(&term).contains("cleared line"),
+        "clear empties the shown log: {}",
+        shown(&term)
+    );
+}
+
 #[test]
 fn the_active_panel_tab_is_underlined() {
     use ratatui::style::Modifier;
@@ -1205,7 +1291,7 @@ fn the_active_panel_tab_is_underlined() {
 fn croft_loch_panel_tabs_step_from_muted_to_text_to_strong() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let t = crate::widgets::surface::tones(app.theme).expect("Croft Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Croft Loch is the default");
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
@@ -1245,7 +1331,7 @@ fn croft_loch_panel_tabs_step_from_muted_to_text_to_strong() {
 fn croft_loch_palette_scrim_sinks_the_active_tabs_underline() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let t = crate::widgets::surface::tones(app.theme).expect("Croft Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Croft Loch is the default");
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     app.open_command_palette();
@@ -1287,7 +1373,7 @@ fn croft_loch_palette_scrim_sinks_the_active_tabs_underline() {
 fn croft_loch_panel_panes_draw_a_hairline_or_the_lip_on_their_top_edge() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let t = crate::widgets::surface::tones(app.theme).expect("Croft Loch is the default");
+    let t = crate::theme::tones(app.theme).expect("Croft Loch is the default");
     app.focus_pane(Pane::Editor);
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -2815,7 +2901,7 @@ fn auto_hide_is_suppressed_while_dragging_prompting_or_in_zen_mode() {
 
     // Mid seam-drag the pointer is over the editor by definition; collapsing
     // under the cursor is exactly the flapping the issue calls out.
-    app.splitter_drag = Some(SplitterDrag::Sidebar);
+    app.gesture = Some(Gesture::Splitter(SplitterDrag::Sidebar));
     assert!(!app.sidebar_auto_hide_allowed(), "a drag suppresses it");
     app.focus_pane(Pane::Editor);
     // Tick past the delay: since #302 defers the collapse, asserting
@@ -2826,7 +2912,7 @@ fn auto_hide_is_suppressed_while_dragging_prompting_or_in_zen_mode() {
         "the drag suppresses the collapse even once the window elapses"
     );
     assert!(app.show_tree, "and the sidebar survives the drag");
-    app.splitter_drag = None;
+    app.gesture = None;
 
     // Zen Mode already owns chrome visibility and wins, as it does today.
     app.zen_mode = true;
@@ -3222,7 +3308,7 @@ fn a_suppressed_tick_does_not_spend_the_reveal_pin() {
     // The user starts dragging the sidebar seam. This suppresses the collapse
     // on its own — independently of the pin — and is transient: it ends when
     // they release the mouse.
-    app.splitter_drag = Some(SplitterDrag::Sidebar);
+    app.gesture = Some(Gesture::Splitter(SplitterDrag::Sidebar));
 
     // Precondition: the drag alone is enough to stop this collapse, so the
     // tick below declines for a reason that is not the pin.
@@ -3251,7 +3337,7 @@ fn a_suppressed_tick_does_not_spend_the_reveal_pin() {
     // sidebar deliberately releases the pin (mod.rs, the `Pane::Tree` arm), so
     // a Tree->Editor round trip would clear the very flag under test. Focus is
     // already on Editor here; the dwell is what needs re-arming.
-    app.splitter_drag = None;
+    app.gesture = None;
     app.focus_pane(Pane::Terminal);
     let pinned_collapse = app.tick_sidebar_auto_hide_at(now + AUTO_HIDE_DWELL * 2);
     assert!(!pinned_collapse, "the pin exempts this one");
@@ -3929,8 +4015,8 @@ fn a_strip_on_the_sidebar_seam_still_unfolds_its_pane() {
             !app.terminals[idx].collapsed,
             "{pos:?}: the strip on the seam is still the way back out"
         );
-        assert_eq!(
-            app.splitter_drag, None,
+        assert!(
+            !matches!(app.gesture, Some(Gesture::Splitter(_))),
             "{pos:?}: a click on a strip is not a sidebar resize"
         );
     }
@@ -4156,6 +4242,144 @@ fn output_select_channel_picks_a_channel_from_the_keyboard() {
     assert_eq!(app.output.selected_name().as_deref(), Some(channel));
 }
 
+/// #2848: OUTPUT draws a scrollbar once its log outgrows the panel, and the
+/// bar answers the mouse as every other one does: a press on the track
+/// jumps the log there, and dragging the thumb keeps it under the pointer.
+#[test]
+fn pressing_and_dragging_the_output_scrollbar_scrolls_the_log() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The bus is process-wide, so the channel carries a name no other test
+    // uses.
+    let channel = "Scrollbar Drag 2848";
+    for i in 0..200 {
+        crate::output::push(
+            channel,
+            crate::output::OutputLevel::Info,
+            &format!("log line {i:03}"),
+        );
+    }
+    app.output.sync();
+    assert!(app.output.select_by_name(channel));
+    app.bottom_panel_tab = BottomPanelTab::Output;
+
+    let backend = ratatui::backend::TestBackend::new(140, 50);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let bar = app.output.last_scrollbar;
+    assert!(
+        bar.width > 0 && bar.height > 2,
+        "200 log lines in the panel must draw a scrollbar"
+    );
+    let left = app.output.last_area.x;
+    let top_row = |term: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+        let buf = term.backend().buffer();
+        (left..bar.x)
+            .map(|x| buf[(x, bar.y)].symbol())
+            .collect::<String>()
+    };
+    // The log follows its tail, so it opens on its last lines.
+    let opened = top_row(&term);
+    assert!(
+        opened.contains("log line") && !opened.contains("log line 000"),
+        "the log opens on its tail: {opened:?}"
+    );
+
+    // A press at the track's top jumps the log to its first line.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, bar.y));
+    term.draw(|f| app.render(f)).unwrap();
+    let jumped = top_row(&term);
+    assert!(
+        jumped.contains("log line 000"),
+        "a press on the scrollbar's top must jump the log to its start: {jumped:?}"
+    );
+
+    // Dragging the thumb to the track's foot follows the pointer back down.
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        bar.x,
+        bar.y + bar.height - 1,
+    ));
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        top_row(&term),
+        opened,
+        "dragging the thumb to the track's foot must bring the tail back"
+    );
+    app.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        bar.x,
+        bar.y + bar.height - 1,
+    ));
+    assert!(app.gesture.is_none(), "the release ends the drag");
+}
+
+/// #2848: the channel list OUTPUT opens over its log can reach the
+/// scrollbar's column, so while the list is open a press there is the
+/// list's (it closes, or picks the row under it), never a scrollbar drag.
+#[test]
+fn a_press_on_the_output_scrollbar_with_the_channel_list_open_is_the_lists() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The bus is process-wide, so the channel carries a name no other test
+    // uses.
+    let channel = "Scrollbar Under List 2848";
+    for i in 0..200 {
+        crate::output::push(
+            channel,
+            crate::output::OutputLevel::Info,
+            &format!("log line {i:03}"),
+        );
+    }
+    app.output.sync();
+    assert!(app.output.select_by_name(channel));
+    app.bottom_panel_tab = BottomPanelTab::Output;
+
+    let backend = ratatui::backend::TestBackend::new(140, 50);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let bar = app.output.last_scrollbar;
+    assert!(bar.width > 0 && bar.height > 2, "the log draws a scrollbar");
+    // The toolbar's channel button shows the channel's name; a click on it
+    // opens the list.
+    let area = app.output.last_area;
+    let toolbar: String = {
+        let buf = term.backend().buffer();
+        (area.x..area.x + area.width)
+            .map(|x| buf[(x, area.y)].symbol())
+            .collect()
+    };
+    let at = toolbar
+        .find(channel)
+        .expect("the toolbar names the shown channel");
+    let button_x = area.x + toolbar[..at].chars().count() as u16;
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        button_x,
+        area.y,
+    ));
+    app.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        button_x,
+        area.y,
+    ));
+    assert!(
+        app.output.dropdown_open(),
+        "the channel button opens the list"
+    );
+    term.draw(|f| app.render(f)).unwrap();
+
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, bar.y));
+    assert!(
+        !app.output.dropdown_open(),
+        "a press on the bar's column while the list is open is the list's"
+    );
+    assert!(app.gesture.is_none(), "and does not start a scrollbar drag");
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), bar.x, bar.y));
+}
+
 /// #852 regression, driven by keys alone: from the editor with the panel
 /// hidden, `Ctrl+Shift+M` shows PROBLEMS, `Ctrl+Shift+U` shows OUTPUT and
 /// `Cmd+Shift+T` brings TERMINAL back over them, each time with the panel
@@ -4354,37 +4578,15 @@ fn dismissing_the_panel_alignment_picker_keeps_the_alignment() {
 /// #2068: the row under the mouse in PROBLEMS, OUTPUT, PORTS and CAPTURES
 /// lights up on every move and goes dark when the pointer leaves, as in the
 /// side bar. These panels read a pointer copied in only at focus changes, so
-/// the highlight stuck on whatever row the pointer was over then.
+/// the highlight stuck on whatever row the pointer was over then; they now
+/// draw with the frame's pointer, all four through one context, so this
+/// checks the one whose rows show it without fixtures, PORTS.
 #[test]
 fn bottom_panel_hover_follows_the_pointer() {
     use crate::widgets::ports::PortOrigin;
     use crossterm::event::MouseEventKind;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    for tab in [
-        BottomPanelTab::Problems,
-        BottomPanelTab::Output,
-        BottomPanelTab::Ports,
-        BottomPanelTab::Captures,
-    ] {
-        app.bottom_panel_tab = tab;
-        draw(&mut app, 140, 50);
-        for (x, y) in [(3, 45), (9, 47), (100, 2)] {
-            app.handle_mouse(mouse(MouseEventKind::Moved, x, y));
-            draw(&mut app, 140, 50);
-            let fed = match tab {
-                BottomPanelTab::Problems => app.problems.hover_pointer,
-                BottomPanelTab::Output => app.output.hover_pointer,
-                BottomPanelTab::Ports => app.ports.hover_pointer,
-                _ => app.captures.hover_pointer,
-            };
-            assert_eq!(
-                fed,
-                Some((x, y)),
-                "{tab:?} draws with the pointer of the last move"
-            );
-        }
-    }
 
     // What the user sees: PORTS fills the row under the pointer, and no other
     // row but the selected one, with the selected row's colour. Rows two and
@@ -4419,20 +4621,25 @@ fn bottom_panel_hover_follows_the_pointer() {
 }
 
 /// #2068: with the secondary side bar open, the Explorer's own OUTLINE
-/// section shows the Explorer's focus. The secondary bar drew its Outline
-/// unfocused by clearing the flag both share, every frame, and never put
-/// it back.
+/// section shows the Explorer's focus: its scrollbar thumb takes the focused
+/// colour while the Explorer has the keyboard and the plain one after. The
+/// secondary bar drew its Outline unfocused by clearing a flag both shared,
+/// every frame, and never put it back; each now draws with its own context.
 #[test]
 fn the_secondary_side_bar_leaves_the_explorer_outline_s_focus_alone() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.secondary_side_bar_visible = true;
+    let (mut app, _) = secondary_outline_app(&tmp, 120);
     app.set_sidebar_view(SidebarView::Explorer);
-    draw(&mut app, 140, 40);
-    assert!(app.outline.focused, "the Explorer has focus");
+    let focused = app.theme.scrollbar_thumb_focused();
+    let thumb_lit = |app: &mut App| {
+        let buf = draw_buffer(app, 140, 40);
+        let bar = app.outline.last_scrollbar;
+        assert!(bar.height > 0, "the Explorer's OUTLINE scrolls");
+        (bar.y..bar.bottom()).any(|y| buf[(bar.x, y)].bg == focused)
+    };
+    assert!(thumb_lit(&mut app), "the Explorer has focus");
     app.focus_pane(Pane::Editor);
-    draw(&mut app, 140, 40);
-    assert!(!app.outline.focused, "and then it does not");
+    assert!(!thumb_lit(&mut app), "and then it does not");
 }
 
 /// #2062: the activity-bar table keeps every view icon where it was: the

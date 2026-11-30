@@ -407,7 +407,7 @@ impl App {
             .filter_entry(|e| {
                 e.depth() == 0
                     || !e.file_type().is_some_and(|t| t.is_dir())
-                    || !crate::widgets::file_finder::is_noise_dir(e.file_name())
+                    || !crate::file_index::is_noise_dir(e.file_name())
             })
             .build()
         {
@@ -490,11 +490,7 @@ impl App {
         if runs.is_empty() {
             return Some(ProjectCheck::Empty);
         }
-        let bin_dir = root.join("node_modules").join(".bin");
-        let local = crate::platform::env::executable_in_dir(&bin_dir, "tsc").or_else(|| {
-            let p = bin_dir.join("tsc");
-            p.is_file().then_some(p)
-        });
+        let local = crate::proc::find::first_in("tsc", [root.join("node_modules").join(".bin")]);
         let (program, prefix): (std::ffi::OsString, &[&str]) = if let Some(local) = local {
             (local.into_os_string(), &[])
         } else {
@@ -1000,7 +996,7 @@ impl App {
         // Croft Loch's title row is a chrome band over the canvas the views
         // paint on, with muted inactive titles.
         let surfaces = self.theme.surfaces();
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let strip_bg = surfaces.map_or(self.theme.editor_bg(), |s| s.chrome());
         frame.render_widget(Block::default().style(Style::default().bg(strip_bg)), strip);
         let brand = self.theme.gradient();
@@ -1251,6 +1247,16 @@ impl App {
         self.focus_pane(Pane::Terminal);
     }
 
+    /// OUTPUT follows its channel while it is on screen (#2861): a line
+    /// written there, or a Clear, shows on the next frame rather than when
+    /// focus next moves. Says whether what the view shows changed, for the
+    /// redraw; a hidden view is left to catch up when it is drawn.
+    pub(super) fn sync_output_panel(&mut self) -> bool {
+        self.bottom_panel_tab == BottomPanelTab::Output
+            && self.output.last_area.width > 0
+            && self.output.sync()
+    }
+
     /// The OUTPUT tab on the Messages channel (#1609): every status message
     /// croft has shown, in full, newest last.
     pub(super) fn show_status_messages(&mut self) {
@@ -1333,7 +1339,7 @@ impl App {
             width,
             height,
         };
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let block = ratatui::widgets::Block::default()
             .borders(ratatui::widgets::Borders::ALL)
             .border_style(Style::default().fg(accent));

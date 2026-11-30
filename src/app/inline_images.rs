@@ -1406,8 +1406,8 @@ impl App {
             };
             crate::iterm2_inline::fit_image_auto(&image.bytes, canvas_w, canvas_h, bg)
         };
-        if let Ok(baked) = baked
-            && let Some(raw) = crate::iterm2_inline::build_inline_image_z(
+        let raw = baked.ok().and_then(|baked| {
+            crate::iterm2_inline::build_inline_image_z(
                 self.inline_protocol,
                 &baked,
                 cell_w,
@@ -1423,9 +1423,17 @@ impl App {
                 // illustrations use.
                 crate::iterm2_inline::KITTY_Z_BELOW_TEXT_AND_BG,
             )
-        {
-            let osc = self.wrap_for_terminal(raw);
-            self.overlays.editor[side].set(osc, desired);
+        });
+        match raw {
+            Some(raw) => {
+                let osc = self.wrap_for_terminal(raw);
+                self.overlays.editor[side].set(osc, desired);
+            }
+            // Nothing to draw yet (a PDF whose first page is still
+            // rendering) or nothing drawable: the picture of whatever the
+            // tab showed before must not stay on screen under this file's
+            // name (#2829 review).
+            None => self.disable_editor_image(side),
         }
     }
 
@@ -2038,6 +2046,24 @@ impl App {
         }
     }
 
+    /// Put the minimap strip on `side` of the editor: the Side submenu's
+    /// rows, and View: Toggle Minimap Side (#871).
+    pub(super) fn set_minimap_side(&mut self, side: MinimapSide) {
+        self.minimap_side = side;
+        // The strip jumps columns: evict the old placement so it doesn't
+        // ghost, and force a rebake at the new position.
+        self.disable_minimap_image();
+    }
+
+    /// View: Toggle Minimap Side (`Cmd+K Shift+M`, #871): the strip to the
+    /// editor's other edge.
+    pub(super) fn toggle_minimap_side(&mut self) {
+        self.set_minimap_side(match self.minimap_side {
+            MinimapSide::Left => MinimapSide::Right,
+            MinimapSide::Right => MinimapSide::Left,
+        });
+    }
+
     /// Show/hide the editor minimap (⌥⌘M, the minimap right-click menu, the
     /// Customize Layout menu, and the "View: Toggle Minimap" palette command
     /// all route here). Hiding evicts the cached strip image so it can't ghost.
@@ -2109,7 +2135,7 @@ impl App {
     /// the breadcrumbs carried across the column. The editor's rule has
     /// eased into the hairline by its far end, so the column takes that.
     pub(super) fn paint_minimap_header(&self, buf: &mut ratatui::buffer::Buffer, column: Rect) {
-        let Some(t) = crate::widgets::surface::tones(self.theme) else {
+        let Some(t) = crate::theme::tones(self.theme) else {
             return;
         };
         let column = column.intersection(buf.area);

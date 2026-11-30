@@ -47,7 +47,7 @@ impl RunControl {
     /// lock is let go between tries, so a cancel from the UI never waits on
     /// that, and the next try sees it.
     pub(super) fn spawn(&self, request: u64, cmd: &mut Command) -> Option<std::io::Result<Child>> {
-        crate::review_ops::retry_while_busy(
+        crate::proc::retry_while_busy(
             || {
                 let mut running = self.running();
                 if self.is_cancelled(request) {
@@ -62,7 +62,7 @@ impl RunControl {
                     Err(e) => Some(Err(e)),
                 }
             },
-            |r| matches!(r, Some(Err(e)) if crate::review_ops::text_file_busy(e)),
+            |r| matches!(r, Some(Err(e)) if crate::proc::text_file_busy(e)),
         )
     }
 

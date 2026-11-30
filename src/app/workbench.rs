@@ -552,7 +552,7 @@ pub(super) fn activity_sponsor_block(bar: Rect, codeql_shown: bool) -> Rect {
 /// pointer), and the hue lifted toward the foreground for the label, so a
 /// count badge reads in its own colour without a hard block of it.
 pub(super) fn chip_tint(
-    t: crate::widgets::surface::Tones,
+    t: crate::theme::Tones,
     hue: (u8, u8, u8),
     hovered: bool,
 ) -> (Color, Color) {
@@ -571,6 +571,47 @@ pub(super) enum SplitterDrag {
     /// snapshot taken at mouse-down (stable for the drag's duration), so the
     /// drag adjusts exactly that boundary in a grid of any depth.
     EditorSeam(editor_layout::Seam),
+}
+
+/// The drag a left press started, live until its release. One value, so two
+/// drags cannot be under way at once: a new press replaces it (#2859), and a
+/// new kind of drag is a new variant the drag handler must cover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Gesture {
+    /// A splitter between parts of the window.
+    Splitter(SplitterDrag),
+    /// The minimap's picture: the editor follows the pointer.
+    Minimap,
+    /// A view's vertical scrollbar: the thumb follows the pointer.
+    Scrollbar(Bar),
+    /// The editor's horizontal scrollbar.
+    EditorHScrollbar,
+    /// A press in the editor's breakpoint lane toggled a breakpoint (#1544),
+    /// so the rest of the gesture is the lane's: its drags are dropped.
+    /// Without it the first drag (some terminals send one at the press cell)
+    /// would anchor a selection at the caret and walk the caret to the
+    /// clicked line, undoing the caret-preserving click.
+    BreakpointLane,
+}
+
+/// Which view's vertical scrollbar a [`Gesture::Scrollbar`] drags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Bar {
+    Editor,
+    Explorer,
+    OpenEditors,
+    Outline,
+    /// The secondary side bar's own Outline (#1326).
+    SecondaryOutline,
+    Timeline,
+    Dependencies,
+    Remote,
+    Search,
+    SourceControl,
+    Testing,
+    CommitGraph,
+    Problems,
+    Output,
 }
 
 /// Minimum width in cells of either editor column while split, so a drag
@@ -1460,7 +1501,7 @@ impl App {
         let inactive_color = self.theme.activity_icon_inactive();
         // Codicons have no bold weight; on Croft Loch bold would only set
         // off some terminals' bold-as-bright, so its glyphs stay regular.
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let glyph_mods = if tones.is_some() {
             Modifier::empty()
         } else {
@@ -1668,10 +1709,7 @@ impl App {
                 self.focus_pane(Pane::Tree);
             }
             SidebarView::Testing => self.focus_pane(Pane::Tree),
-            SidebarView::CodeQL => {
-                self.codeql.theme = self.theme;
-                self.focus_pane(Pane::Tree);
-            }
+            SidebarView::CodeQL => self.focus_pane(Pane::Tree),
         }
     }
 
@@ -1762,7 +1800,7 @@ impl App {
         // Mid-drag on the sidebar seam: the pointer is over the editor by
         // definition, and collapsing under the cursor is the flapping the
         // issue calls out.
-        if self.splitter_drag.is_some() {
+        if matches!(self.gesture, Some(Gesture::Splitter(_))) {
             return false;
         }
         // Any pop-up may be anchored over sidebar space, and many ask about
@@ -1772,7 +1810,7 @@ impl App {
             return false;
         }
         // An Explorer drag is a drag over the sidebar the user is dragging
-        // FROM; `splitter_drag` does not cover it.
+        // FROM; a splitter gesture does not cover it.
         if self.tree_drag.is_some() {
             return false;
         }
@@ -1982,7 +2020,7 @@ impl App {
         // A `surfaces` theme floats the hint as a raised card in body text,
         // the accent only on its edge, rather than accent text in an accent
         // box on the canvas.
-        let tones = crate::widgets::surface::tones(self.theme);
+        let tones = crate::theme::tones(self.theme);
         let (bg, fg) = match tones {
             Some(t) => (t.raised(), t.text()),
             None => (self.theme.editor_bg(), accent),

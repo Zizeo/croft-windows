@@ -39,7 +39,7 @@ impl EditorTabs {
             tab_strip: Box::default(),
             last_full_area: Rect::default(),
             search_highlight_term: None,
-            search_highlight_opts: crate::widgets::search::SearchOpts::default(),
+            search_highlight_opts: crate::search::SearchOpts::default(),
             hover_pointer: None,
             released_bookmarks: Vec::new(),
         }
@@ -55,11 +55,7 @@ impl EditorTabs {
     /// search mode (case / whole-word / regex) re-paints the file with
     /// the matching rule. Also persists term + opts so editors created
     /// after this call (e.g. after a close + reopen) inherit them.
-    pub fn set_search_highlight(
-        &mut self,
-        term: Option<String>,
-        opts: crate::widgets::search::SearchOpts,
-    ) {
+    pub fn set_search_highlight(&mut self, term: Option<String>, opts: crate::search::SearchOpts) {
         let normalised = term.filter(|s| !s.is_empty());
         let cleared = normalised.is_none();
         self.search_highlight_term = normalised.clone();
@@ -101,9 +97,10 @@ impl EditorTabs {
             }
             return;
         }
-        if let Some(page) = ed.pdf_page() {
+        if let Some(page) = ed.pdf_target_page() {
             // One page per wheel event, like the focused preview: the
-            // caller's notches are text lines (3 a tick), not pages.
+            // caller's notches are text lines (3 a tick), not pages. From
+            // the page asked for last, which may still be rendering (#2824).
             let target = if notches >= 0 {
                 page.saturating_add(1)
             } else {
@@ -229,6 +226,24 @@ impl EditorTabs {
                     }
                 }
                 ExternalChange::Unchanged => {}
+            }
+        }
+        report
+    }
+
+    /// The PDF rebuilds that landed since the last ask (#2827), as the
+    /// sweep would have reported them had they rendered there.
+    pub fn take_landed_reloads(&mut self) -> ExternalReloadReport {
+        let mut report = ExternalReloadReport::default();
+        for ed in &mut self.editors {
+            let (Some(outcome), Some(path)) = (ed.pdf_jobs.reload_outcome.take(), ed.path.clone())
+            else {
+                continue;
+            };
+            match outcome {
+                ExternalChange::Reloaded => report.reloaded.push(path),
+                ExternalChange::ReloadFailed => report.failed.push(path),
+                _ => {}
             }
         }
         report
@@ -855,6 +870,55 @@ impl EditorTabs {
             e.focused = i == self.active;
         }
         ed
+    }
+
+    /// How `moved`, a tab moved in from another group, lands here (#2745).
+    /// A group shows a file once, as in VS Code: when one of this group's
+    /// tabs already holds the file, the move ends on one tab, the copy that
+    /// holds unsaved work, by [`holds_unsaved_work`] alone. Each group keeps
+    /// its own buffer, so both copies can hold work of their own; then
+    /// neither can go. Equal text is no proof two copies are the same: a
+    /// hex or sheet tab keeps its edits outside `lines`, and a changed line
+    /// ending leaves them as they were.
+    pub fn landing_for(&self, moved: &Editor) -> MoveLanding {
+        let plain = |e: &Editor| e.diff.is_none() && e.symbol_view.is_none();
+        let twin = moved
+            .path
+            .as_deref()
+            .filter(|_| plain(moved))
+            .and_then(|path| self.find_tab_matching(path, plain));
+        let Some(idx) = twin else {
+            return MoveLanding::New;
+        };
+        match (
+            holds_unsaved_work(moved),
+            holds_unsaved_work(&self.editors[idx]),
+        ) {
+            (false, _) => MoveLanding::Twin(idx),
+            (true, false) => MoveLanding::Replace(idx),
+            (true, true) => MoveLanding::Clash(idx),
+        }
+    }
+
+    /// Take in `moved` from another group, as [`Self::landing_for`] says,
+    /// and make the tab it lands on active. A clash, which the caller
+    /// refuses before taking the tab out of its group, keeps both copies.
+    pub fn receive_moved(&mut self, mut moved: Editor) {
+        match self.landing_for(&moved) {
+            MoveLanding::New | MoveLanding::Clash(_) => self.push_editor(moved),
+            MoveLanding::Twin(idx) => {
+                self.select(idx);
+            }
+            MoveLanding::Replace(idx) => {
+                // The slot keeps its place, so its pin and preview state go
+                // with it: pinned tabs stay ahead, one preview per group.
+                moved.pinned = self.editors[idx].pinned;
+                moved.preview = self.editors[idx].preview;
+                moved.focused = false;
+                self.editors[idx] = moved;
+                self.select(idx);
+            }
+        }
     }
 
     /// Add `ed` (moved from another group) and make it active. A blank-initial
@@ -1500,7 +1564,7 @@ pub(super) struct SurfaceTab<'a> {
     close_x: u16,
     ed: &'a Editor,
     theme: crate::theme::Theme,
-    t: crate::widgets::surface::Tones,
+    t: crate::theme::Tones,
     /// The tab body's fill: canvas when active, the hover lift, or chrome.
     bg: Color,
     is_active: bool,
@@ -1683,7 +1747,7 @@ impl Widget for &mut EditorTabs {
         // never changes width as its file goes dirty), and only the active
         // tab of the group with the keyboard wears the accent, as an
         // underline. Every other theme keeps ` {label} {close} `.
-        let tones = crate::widgets::surface::tones(theme);
+        let tones = crate::theme::tones(theme);
         let group_focused = self.editors[active].focused;
         let has_keyboard = group_focused && !self.editors[active].overlay_has_keyboard;
         let icon_w: u16 = if tones.is_some() { 2 } else { 0 };
@@ -1900,7 +1964,7 @@ impl Widget for &mut EditorTabs {
             // separators, muted crumbs leading to the one you are in (the
             // last) in body text, the file and symbol crumbs led by their
             // icons.
-            let tones = crate::widgets::surface::tones(theme);
+            let tones = crate::theme::tones(theme);
             let last = self.breadcrumbs.len() - 1;
             for (i, crumb) in self.breadcrumbs.iter().enumerate() {
                 if i > 0 {

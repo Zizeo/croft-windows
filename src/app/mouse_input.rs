@@ -560,6 +560,7 @@ impl App {
     }
 
     pub(super) fn handle_mouse(&mut self, m: MouseEvent) {
+        let _turn = crate::proc::UiTurn::enter();
         self.editor.sync_occurrence_word_sel();
         if self.screencast.is_on()
             && let MouseEventKind::Down(button) = m.kind
@@ -614,25 +615,98 @@ impl App {
         if self.editor.box_selecting() {
             self.editor.end_box_select();
         }
-        self.splitter_drag = None;
-        self.minimap_drag = false;
-        self.scrollbar_drag = None;
-        self.editor_hscrollbar_drag = false;
-        self.breakpoint_lane_press = false;
-        self.outline_scrollbar_drag = false;
-        self.secondary_outline_scrollbar_drag = false;
-        self.open_editors_scrollbar_drag = false;
-        self.timeline_scrollbar_drag = false;
-        self.deps_scrollbar_drag = false;
-        self.testing_scrollbar_drag = false;
-        self.graph_scrollbar_drag = false;
+        self.gesture = None;
         self.scrub_dragging = false;
         if self.tree_drag.take().is_some() {
             self.tree.drag_target = None;
         }
+        // A selection being dragged in a rendered view keeps what it has
+        // selected, but stops following the pointer: its views take a drag
+        // before anything else does, so a stale one would claim the next
+        // gesture's whole drag.
+        if let Some(md) = self.editor.markdown_preview.as_mut() {
+            md.dragging = false;
+        }
+        if let Some(log) = self.editor.log.as_mut() {
+            log.dragging = false;
+        }
+    }
+
+    /// A drag while `gesture` is live: the splitter, scrollbar thumb or
+    /// minimap follows the pointer; a breakpoint-lane press drops it.
+    fn drag_gesture(&mut self, gesture: Gesture, column: u16, row: u16) {
+        match gesture {
+            Gesture::Splitter(kind) => self.handle_splitter_drag(kind, column, row),
+            Gesture::Minimap => self.minimap_scroll_to_row(row),
+            Gesture::EditorHScrollbar => {
+                self.editor.scroll_to_bar_x(column);
+                self.poke_cursor();
+            }
+            // The lane press owns its gesture: no selection drag (#1544).
+            Gesture::BreakpointLane => {}
+            Gesture::Scrollbar(bar) => self.drag_scrollbar(bar, row),
+        }
+    }
+
+    /// The thumb of `bar` follows the pointer to `row`.
+    fn drag_scrollbar(&mut self, bar: Bar, row: u16) {
+        match bar {
+            Bar::Editor => {
+                self.editor.scroll_to_bar_y(row);
+                self.poke_cursor();
+            }
+            Bar::Explorer => {
+                self.tree.scroll_to_bar_y(row);
+            }
+            Bar::OpenEditors => {
+                self.open_editors.scroll_to_bar_y(row);
+            }
+            Bar::Outline => {
+                self.outline.scroll_to_bar_y(row);
+            }
+            Bar::SecondaryOutline => {
+                self.with_secondary_outline(|o| o.scroll_to_bar_y(row));
+            }
+            Bar::Timeline => {
+                self.timeline.scroll_to_bar_y(row);
+            }
+            Bar::Dependencies => {
+                self.dependencies.scroll_to_bar_y(row);
+            }
+            Bar::Remote => {
+                self.remote.scroll_to_bar_y(row);
+            }
+            Bar::Search => {
+                self.search.scroll_to_bar_y(row);
+            }
+            Bar::SourceControl => {
+                self.source_control.scroll_to_bar_y(row);
+            }
+            Bar::Testing => {
+                self.testing.scroll_to_bar_y(row);
+            }
+            Bar::CommitGraph => {
+                self.commit_graph.scroll_to_bar_y(row);
+            }
+            Bar::Problems => {
+                self.problems.scroll_to_bar_y(row);
+            }
+            Bar::Output => {
+                self.output.scroll_to_bar_y(row);
+            }
+        }
     }
 
     pub(super) fn handle_mouse_inner(&mut self, m: MouseEvent) {
+        // A press starts a new gesture (#2859). One still live here lost its
+        // release (the button let go outside the window, or a terminal that
+        // dropped it), so it ends now the way one a pop-up cut short does:
+        // without its drop, and with a press a program in a terminal pane
+        // asked for released there. Left live, it took every later drag
+        // ahead of whatever the new press started.
+        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.abandon_mouse_gestures(&m);
+        }
         // So does a click (#1609), except on the message itself, which opens
         // its full text below.
         let on_message = rect_contains(self.status_message_rect, m.column, m.row);
@@ -1497,576 +1571,13 @@ impl App {
 
         match m.kind {
             MouseEventKind::Down(MouseButton::Right) => {
-                // Minimap strip right-click: the VS Code-style options menu
-                // (Minimap toggle + Side submenu). Checked first so the strip
-                // wins over the editor pane it sits beside.
-                if rect_contains(self.minimap_img_rect, m.column, m.row) {
-                    self.open_minimap_menu(m.column, m.row);
-                    return;
-                }
-                // A COMMITS graph row (#1627): the commit's actions.
-                if self.show_tree
-                    && self.sidebar_view == SidebarView::SourceControl
-                    && rect_contains(self.commit_graph.last_area, m.column, m.row)
-                    && !rect_contains(self.commit_graph.last_scrollbar, m.column, m.row)
-                    && let Some(commit) = self.commit_graph.commit_at(m.row)
+                if let Some(target) =
+                    self.right_click_target(m.column, m.row, in_tree, in_editor, terminal_hit)
                 {
-                    let menu = self.commit_graph_menu((m.column, m.row), commit);
-                    self.focus_pane(Pane::Tree);
-                    self.context_menu = Some(menu);
-                    return;
-                }
-                // A PROBLEMS diagnostic row: Fix with Navigator (#374).
-                // Offered whether or not a navigator is seated, like the
-                // CAPTURES ask: the menu model has no disabled state, and a
-                // refusal that says why beats a greyed entry.
-                if self.bottom_panel_tab == BottomPanelTab::Problems
-                    && rect_contains(self.problems.last_area, m.column, m.row)
-                    && let Some((path, item)) = self.problems.diagnostic_at(m.row)
-                {
-                    self.context_menu = Some(ContextMenu::flat(
-                        (m.column, m.row),
-                        vec![(
-                            String::from("Fix with Navigator"),
-                            MenuAction::FixProblemWithNavigator { path, item },
-                        )],
-                        self.tree.root.clone(),
-                    ));
-                    return;
-                }
-                // A Run and Debug row: copy a variable's value or
-                // expression, watch it, or copy the call stack (#1546).
-                if in_tree
-                    && self.sidebar_view == SidebarView::RunDebug
-                    && let Some(idx) = self.run_debug.debug_row_at(m.row)
-                {
-                    let items = self.debug_row_menu(idx);
-                    if !items.is_empty() {
-                        self.context_menu = Some(ContextMenu::flat(
-                            (m.column, m.row),
-                            items,
-                            self.tree.root.clone(),
-                        ));
-                    }
-                    return;
-                }
-                // An OUTLINE row: go to the symbol, or open it as its own
-                // tab (#369).
-                if rect_contains(self.outline.last_area, m.column, m.row)
-                    && let Some(idx) = self.outline.row_at(m.row)
-                    && let Some((path, line, col)) = self.outline.jump_target(idx)
-                    && let Some(sym) = self.outline.symbols().get(idx)
-                {
-                    let (name, first, last) = (
-                        sym.name.clone(),
-                        sym.range_start_line as usize,
-                        sym.range_end_line as usize,
-                    );
-                    self.context_menu = Some(ContextMenu::flat(
-                        (m.column, m.row),
-                        vec![
-                            (
-                                String::from("Go to Symbol"),
-                                MenuAction::GoToOutlineSymbol {
-                                    path: path.clone(),
-                                    line,
-                                    col,
-                                },
-                            ),
-                            (
-                                String::from("Open Symbol in Its Own Tab"),
-                                MenuAction::OpenSymbolTab {
-                                    path,
-                                    name,
-                                    first,
-                                    last,
-                                },
-                            ),
-                        ],
-                        self.tree.root.clone(),
-                    ));
-                    return;
-                }
-                // A CAPTURES row: the ask is offered whether or not a
-                // navigator is seated, and says so if none is (#372).
-                if self.bottom_panel_tab == BottomPanelTab::Captures
-                    && rect_contains(self.captures.last_area, m.column, m.row)
-                    && let Some(idx) = self.captures.row_at(m.column, m.row)
-                {
-                    self.captures.select_index(idx);
-                    self.context_menu = Some(ContextMenu::flat(
-                        (m.column, m.row),
-                        vec![(
-                            String::from("Ask Navigator About This Line"),
-                            MenuAction::AskNavigatorAboutCapture,
-                        )],
-                        self.tree.root.clone(),
-                    ));
-                    return;
-                }
-                // Editor tab strip: right-click on a tab opens the
-                // Close / Close Others / Close to the Right / Close All
-                // menu. Routed here BEFORE the explorer branch so the
-                // hit-test wins even when the editor pane shares its
-                // column with the sidebar.
-                if let Some(tab_idx) = self.editor.tab_at(m.column, m.row) {
-                    self.focus_pane(Pane::Editor);
-                    let tab_path = self.editor.tab_path(tab_idx);
-                    let items = build_tab_context_menu_items(
-                        tab_idx,
-                        self.editor.tab_count(),
-                        self.editor_layout.is_split(),
-                        tab_path.as_deref(),
-                        !self.is_remote && crate::platform::os::reveal_supported(),
-                        self.editor.is_preview(tab_idx),
-                        self.editor.is_pinned(tab_idx),
-                    );
-                    self.context_menu = Some(ContextMenu {
-                        crumb: None,
-                        scroll: Default::default(),
-                        submenu_scroll: Default::default(),
-                        look: MenuLook::Panel,
-                        keyed: true,
-                        origin: (m.column, m.row),
-                        items,
-                        selected: 0,
-                        open_submenu: None,
-                        submenu_selected: 0,
-                        target_dir: self.tree.root.clone(),
-                    });
-                    return;
-                }
-                // Terminal pane right-click: the `…`-overflow equivalent. Rename
-                // and Clear (the gaps vs VS Code's toolbar); split/close already
-                // have buttons and chords.
-                // A folded pane clears its `last_area`, so `terminal_at_pos`
-                // can never name one and the menu's "Expand Terminal" branch
-                // was unreachable while KEYBINDINGS.md advertised it (#313).
-                // Fall back to the strips so a folded pane has a second
-                // gesture rather than left-click alone.
-                let terminal_hit = terminal_hit.or_else(|| {
-                    self.terminal_strip_rects
-                        .iter()
-                        .position(|r| rect_contains(*r, m.column, m.row))
-                });
-                if self.bottom_panel_tab == BottomPanelTab::Terminal
-                    && let Some(idx) = terminal_hit
-                {
-                    self.active_terminal = idx;
-                    self.focus_pane(Pane::Terminal);
-                    // A folded pane cannot BE the active one: `focus_pane`
-                    // runs `sync_focus_flags`, whose invariant walks focus to
-                    // the nearest expanded neighbour rather than leave it on
-                    // a pane with nothing painted. Entries carrying `idx` are
-                    // unaffected, but the ones that read `active_terminal`
-                    // would act on that neighbour while this menu names THIS
-                    // pane - and the broadcast entry read its label from
-                    // `idx` while toggling the neighbour, so it could say
-                    // "Exclude from Broadcast" and include a different pane.
-                    // Each of them is also a gesture on a grid the user
-                    // cannot see while the pane is a strip.
-                    let folded = self.terminals.get(idx).is_some_and(|t| t.collapsed);
-                    let mut items: Vec<MenuEntry> = Vec::new();
-                    // Copy and Paste lead the menu, as they do in VS Code's
-                    // terminal. Both act on the ACTIVE pane, so a folded one
-                    // offers neither: focus has already walked to an expanded
-                    // neighbour, and pasting into a grid the user cannot see
-                    // is worse than not offering the entry at all.
-                    if !folded {
-                        // Copy appears only while there is something to copy.
-                        // The menu model has no disabled state, and an entry
-                        // that silently copies nothing is worse than no entry.
-                        if self.terminals[idx]
-                            .selection()
-                            .is_some_and(|s| s.has_area())
-                        {
-                            items.push(MenuEntry::Item {
-                                label: String::from("Copy"),
-                                action: MenuAction::TerminalCopySelection,
-                            });
-                        }
-                        items.push(MenuEntry::Item {
-                            label: String::from("Paste"),
-                            action: MenuAction::TerminalPaste,
-                        });
-                    }
-                    items.push(MenuEntry::Item {
-                        label: String::from("Rename Terminal"),
-                        action: MenuAction::RenameTerminal(idx),
-                    });
-                    items.push(MenuEntry::Item {
-                        label: String::from("Clear"),
-                        action: MenuAction::ClearTerminal(idx),
-                    });
-                    // Split and Kill, as in VS Code's terminal menu (#1598):
-                    // GNOME Terminal and Konsole keep Ctrl+Shift+T / W for
-                    // their own New Tab and Close Tab, so off the kitty
-                    // protocol this menu is the keyboard-free route. Split
-                    // opens beside the ACTIVE pane, so a folded one offers
-                    // only Kill, which carries its own index; a lone pane
-                    // cannot be closed, so it offers no Kill.
-                    if !folded {
-                        items.push(MenuEntry::Item {
-                            label: String::from("Split Terminal"),
-                            action: MenuAction::SplitTerminal,
-                        });
-                    }
-                    if self.terminals.len() > 1 {
-                        items.push(MenuEntry::Item {
-                            label: String::from("Kill Terminal"),
-                            action: MenuAction::KillTerminal(idx),
-                        });
-                    }
-                    if !folded {
-                        items.extend([
-                            MenuEntry::Item {
-                                label: String::from("Quick Select"),
-                                action: MenuAction::TerminalQuickSelect,
-                            },
-                            MenuEntry::Item {
-                                label: String::from("Copy Mode"),
-                                action: MenuAction::TerminalCopyMode,
-                            },
-                            MenuEntry::Item {
-                                label: String::from("Command History"),
-                                action: MenuAction::TerminalCommandHistory,
-                            },
-                            MenuEntry::Item {
-                                label: String::from("Open Scrollback in Editor"),
-                                action: MenuAction::OpenScrollbackInEditor,
-                            },
-                        ]);
-                    }
-                    // Undo close only appears while a parked pane is alive
-                    // to restore (the grace window).
-                    if !self.closed_terminals.is_empty() {
-                        items.push(MenuEntry::Item {
-                            label: String::from("Reopen Closed Terminal"),
-                            action: MenuAction::UndoCloseTerminal,
-                        });
-                    }
-                    // Maximize and broadcast both need a second pane, so a
-                    // lone terminal doesn't offer them.
-                    if self.terminals.len() > 1 {
-                        items.push(MenuEntry::Item {
-                            label: String::from(if self.terminal_pane_maximized {
-                                "Restore Terminal Split"
-                            } else {
-                                "Maximize Terminal"
-                            }),
-                            action: MenuAction::ToggleMaximizeTerminal(idx),
-                        });
-                        // Collapse is meaningless while maximize owns the
-                        // whole panel and the flags are ignored, so the entry
-                        // is not offered there.
-                        if !self.terminal_pane_maximized {
-                            items.push(MenuEntry::Item {
-                                label: String::from(if self.terminals[idx].collapsed {
-                                    "Expand Terminal"
-                                } else {
-                                    "Collapse Terminal"
-                                }),
-                                action: MenuAction::ToggleCollapseTerminal(idx),
-                            });
-                        }
-                        items.push(MenuEntry::Item {
-                            label: String::from(if self.broadcast_input {
-                                "Stop Broadcast Input"
-                            } else {
-                                "Broadcast Input"
-                            }),
-                            action: MenuAction::ToggleBroadcastInput,
-                        });
-                        if self.broadcast_input && !folded {
-                            items.push(MenuEntry::Item {
-                                label: String::from(if self.terminals[idx].broadcast_excluded {
-                                    "Include in Broadcast"
-                                } else {
-                                    "Exclude from Broadcast"
-                                }),
-                                action: MenuAction::ToggleBroadcastExclusion,
-                            });
-                        }
-                    }
-                    self.context_menu = Some(ContextMenu {
-                        crumb: None,
-                        scroll: Default::default(),
-                        submenu_scroll: Default::default(),
-                        look: MenuLook::Panel,
-                        keyed: true,
-                        origin: (m.column, m.row),
-                        items,
-                        selected: 0,
-                        open_submenu: None,
-                        submenu_selected: 0,
-                        target_dir: self.tree.root.clone(),
-                    });
-                    return;
-                }
-                if in_tree && self.sidebar_view == SidebarView::Explorer {
-                    self.focus_pane(Pane::Tree);
-                    // A right-click on the sticky band context-menus the
-                    // PINNED directory, not the covered row (#117): the band
-                    // hit wins the row resolution and the menu flow proceeds
-                    // for that node.
-                    let node_idx = self
-                        .tree
-                        .sticky_row_at(m.row)
-                        .or_else(|| self.tree.node_at_y(m.row));
-                    if let Some(idx) = node_idx {
-                        let path_clicked = self.tree.nodes[idx].path.clone();
-                        let already_marked = self.tree.marked.contains(&path_clicked);
-                        if already_marked {
-                            self.tree.selected = idx;
-                        } else {
-                            self.tree.select_replace(idx);
-                        }
-                    }
-                    let node = node_idx.and_then(|i| self.tree.nodes.get(i));
-                    let target_dir =
-                        crate::widgets::file_tree::create_target_dir_for(node, &self.tree.root);
-                    let selection = self.tree.action_paths();
-                    let mut items = self.tree_context_menu_items(node, &selection, &target_dir);
-                    let clicked = node.map(|n| n.path.clone());
-                    maybe_add_reveal_in_finder(
-                        &mut items,
-                        clicked.as_deref(),
-                        !self.is_remote && crate::platform::os::reveal_supported(),
-                    );
-                    self.context_menu =
-                        Some(ContextMenu::flat((m.column, m.row), items, target_dir));
-                    return;
-                }
-                // Editor gutter: right-click in the glyph margin / line-number
-                // column opens the breakpoint menu (Add / Remove Breakpoint,
-                // Add Conditional / Edit Condition), mirroring VS Code's
-                // glyph-margin context menu. Routed before the body branch so a
-                // gutter click never falls through to the symbol menu. Diff /
-                // sheet / image tabs have no debuggable source lines.
-                if in_editor
-                    && self.editor.diff.is_none()
-                    && self.editor.sheet.is_none()
-                    && self.editor.image.is_none()
-                    && let Some(line0) = self.editor.gutter_line_at(m.column, m.row)
-                {
-                    self.focus_pane(Pane::Editor);
-                    let line = line0 + 1; // 1-based, as breakpoints are stored
-                    let (has_bp, has_cond, has_log) = self
-                        .editor
-                        .path
-                        .as_ref()
-                        .map(|p| {
-                            let has_bp = self
-                                .editor
-                                .breakpoints
-                                .get(p)
-                                .is_some_and(|s| s.contains(&line));
-                            let has_cond = self
-                                .editor
-                                .breakpoint_conditions
-                                .get(p)
-                                .is_some_and(|c| c.contains_key(&line));
-                            let has_log = self
-                                .editor
-                                .breakpoint_logs
-                                .get(p)
-                                .is_some_and(|m| m.contains_key(&line));
-                            (has_bp, has_cond, has_log)
-                        })
-                        .unwrap_or((false, false, false));
-                    let toggle_label = if has_bp {
-                        String::from("Remove Breakpoint")
-                    } else {
-                        String::from("Add Breakpoint")
-                    };
-                    let cond_label = if has_cond {
-                        String::from("Edit Condition\u{2026}")
-                    } else {
-                        String::from("Add Conditional Breakpoint\u{2026}")
-                    };
-                    let log_label = if has_log {
-                        String::from("Edit Logpoint")
-                    } else {
-                        String::from("Add Logpoint")
-                    };
-                    let mut items = vec![
-                        // Bookmarks sit above the breakpoint group: same gutter,
-                        // different tool, and the Bookmarks extension's own
-                        // labels so the chords read the same as in VS Code.
-                        (
-                            String::from("Toggle Bookmark"),
-                            MenuAction::ToggleBookmarkAt { line },
-                        ),
-                        (String::from("Next Bookmark"), MenuAction::NextBookmark),
-                        (
-                            String::from("Previous Bookmark"),
-                            MenuAction::PreviousBookmark,
-                        ),
-                        (toggle_label, MenuAction::ToggleBreakpointAt { line }),
-                        (cond_label, MenuAction::EditBreakpointConditionAt { line }),
-                        (log_label, MenuAction::EditLogpointAt { line }),
-                    ];
-                    // The resident navigator's line-scoped ask, only while
-                    // one is seated (`line` here is 1-based, the box 0-based).
-                    if self.pair_host.is_some() {
-                        items.push((
-                            String::from("Ask Navigator"),
-                            MenuAction::AskNavigatorAt {
-                                line: line.saturating_sub(1),
-                            },
-                        ));
-                    }
-                    self.context_menu = Some(ContextMenu::flat(
-                        (m.column, m.row),
-                        items,
-                        self.tree.root.clone(),
-                    ));
-                    return;
-                }
-                // Editor body: right-click over a text buffer opens the symbol
-                // menu (Go to Definition / Rename Symbol / Change All
-                // Occurrences). Read-only diff / sheet / image tabs have no
-                // symbols, so they're excluded.
-                if in_editor
-                    && self.editor.diff.is_none()
-                    && self.editor.sheet.is_none()
-                    && self.editor.image.is_none()
-                    && let Some((row, col)) = self.editor.buffer_pos_at(m.column, m.row)
-                {
-                    self.focus_pane(Pane::Editor);
-                    let mut items = vec![(
-                        String::from("Go to Definition"),
-                        MenuAction::GoToDefinitionAt { row, col },
-                    )];
-                    // Only offer "Go to Declaration" when this file's language
-                    // server actually implements `textDocument/declaration`.
-                    // TypeScript's vtsls advertises `declarationProvider: false`,
-                    // so the row is hidden there, exactly as VS Code does.
-                    if self.editor_language_supports_declaration() {
-                        items.push((
-                            String::from("Go to Declaration"),
-                            MenuAction::GoToDeclarationAt { row, col },
-                        ));
-                    }
-                    // "Go to Type Definition" is offered only when the server
-                    // implements `textDocument/typeDefinition` (vtsls,
-                    // basedpyright, rust-analyzer and gopls all do), mirroring
-                    // VS Code's ordering right after Go to Declaration.
-                    if self.editor_language_supports_type_definition() {
-                        items.push((
-                            String::from("Go to Type Definition"),
-                            MenuAction::GoToTypeDefinitionAt { row, col },
-                        ));
-                    }
-                    // "Go to Implementations" is offered only when the server
-                    // implements `textDocument/implementation` (rust-analyzer,
-                    // gopls, vtsls do), placed right after Type Definition to
-                    // mirror VS Code's Go To submenu order.
-                    if self.editor_language_supports_implementation() {
-                        items.push((
-                            String::from("Go to Implementations"),
-                            MenuAction::GoToImplementationAt { row, col },
-                        ));
-                    }
-                    // "Go to References" is offered only when the server
-                    // implements `textDocument/references` (every server croft
-                    // ships does), placed last in the Go To group to mirror VS
-                    // Code's submenu order.
-                    if self.editor_language_supports_references() {
-                        items.push((
-                            String::from("Go to References"),
-                            MenuAction::GoToReferencesAt { row, col },
-                        ));
-                    }
-                    // Call hierarchy, one level per invocation: who calls
-                    // this (incoming) and what does this call (outgoing).
-                    if self.editor_language_supports_call_hierarchy() {
-                        items.push((
-                            String::from("Show Incoming Calls"),
-                            MenuAction::ShowCallsAt {
-                                row,
-                                col,
-                                incoming: true,
-                            },
-                        ));
-                        items.push((
-                            String::from("Show Outgoing Calls"),
-                            MenuAction::ShowCallsAt {
-                                row,
-                                col,
-                                incoming: false,
-                            },
-                        ));
-                    }
-                    items.push((String::from("Go Back"), MenuAction::NavigateBack));
-                    items.push((String::from("Go Forward"), MenuAction::NavigateForward));
-                    items.push((
-                        String::from("Rename Symbol"),
-                        MenuAction::RenameSymbolAt { row, col },
-                    ));
-                    items.push((
-                        String::from("Change All Occurrences"),
-                        MenuAction::ChangeAllOccurrencesAt { row, col },
-                    ));
-                    // Sharing the lines (#1610), for a file on disk; why a
-                    // link cannot be made is said when it is asked for.
-                    if self.editor.path.is_some() {
-                        items.push((String::from("Copy Permalink"), MenuAction::CopyPermalink));
-                        items.push((String::from("Open on Remote"), MenuAction::OpenOnRemote));
-                    }
-                    if self.editor_language_supports_code_action() {
-                        items.push((
-                            String::from("Quick Fix"),
-                            MenuAction::QuickFixAt { row, col },
-                        ));
-                    }
-                    // The navigator's selection-scoped ask (GitHub-review
-                    // style), only while one is seated and lines are selected.
-                    if self.pair_host.is_some()
-                        && let Some((start, end)) = self.editor.selection_rows()
-                    {
-                        items.push((
-                            String::from("Ask Navigator About Selection"),
-                            MenuAction::AskNavigatorSelection { start, end },
-                        ));
-                    }
-                    let mut menu =
-                        ContextMenu::flat((m.column, m.row), items, self.tree.root.clone());
-                    // Then the clipboard and the palette, as VS Code's editor
-                    // menu ends (#1117): the way to copy where the keys are
-                    // awkward (Linux terminals, the `croft web` canvas).
-                    // Cut and Paste edit the buffer, so only an editable text
-                    // view offers them: a rendered preview hides its source
-                    // and swallows those keys too. Copy takes the selection
-                    // the view shows.
-                    let editable = self.editor_is_text();
-                    let mut clipboard = Vec::new();
-                    if editable && self.editor.selection.is_some_and(|s| s.has_area()) {
-                        clipboard.push(MenuEntry::item("Cut", MenuAction::EditorCut));
-                    }
-                    if self.editor_view_has_selection() {
-                        clipboard.push(MenuEntry::item("Copy", MenuAction::EditorCopy));
-                    }
-                    if editable {
-                        clipboard.push(MenuEntry::item("Paste", MenuAction::EditorPaste));
-                    }
-                    if !clipboard.is_empty() {
-                        menu.items.push(MenuEntry::Separator);
-                        menu.items.extend(clipboard);
-                    }
-                    menu.items.push(MenuEntry::Separator);
-                    menu.items.push(MenuEntry::item(
-                        "Command Palette",
-                        MenuAction::ShowCommandPalette,
-                    ));
-                    self.context_menu = Some(menu);
+                    self.open_context_menu(target, (m.column, m.row));
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                // A new press starts a new gesture, even if the release of a
-                // breakpoint-lane press never arrived.
-                self.breakpoint_lane_press = false;
-                self.editor_line_drag = None;
                 if in_secondary_outline {
                     self.click_secondary_outline(m.column, m.row);
                     return;
@@ -2240,14 +1751,14 @@ impl App {
                         && !graph_bar
                         && self.decoration_dot_at(m.column, m.row).is_none()
                     {
-                        self.splitter_drag = Some(SplitterDrag::Sidebar);
+                        self.gesture = Some(Gesture::Splitter(SplitterDrag::Sidebar));
                         return;
                     }
                 }
                 // Any seam between editor groups in the grid (any depth). Same
                 // two-cell hit-zone as the other seams.
                 if let Some(seam) = self.seam_at(m.column, m.row) {
-                    self.splitter_drag = Some(SplitterDrag::EditorSeam(seam));
+                    self.gesture = Some(Gesture::Splitter(SplitterDrag::EditorSeam(seam)));
                     return;
                 }
                 // OPEN EDITORS: header toggles collapse; a row activates that
@@ -2257,7 +1768,7 @@ impl App {
                 if rect_contains(self.open_editors.last_area, m.column, m.row) {
                     if rect_contains(self.open_editors.last_scrollbar, m.column, m.row) {
                         self.open_editors.scroll_to_bar_y(m.row);
-                        self.open_editors_scrollbar_drag = true;
+                        self.gesture = Some(Gesture::Scrollbar(Bar::OpenEditors));
                     } else if self.open_editors.hit_save_all(m.column, m.row) {
                         // VS Code's Save All on the section header (#852),
                         // checked first: the header row holds the button.
@@ -2276,7 +1787,7 @@ impl App {
                 if rect_contains(self.timeline.last_area, m.column, m.row) {
                     if rect_contains(self.timeline.last_scrollbar, m.column, m.row) {
                         self.timeline.scroll_to_bar_y(m.row);
-                        self.timeline_scrollbar_drag = true;
+                        self.gesture = Some(Gesture::Scrollbar(Bar::Timeline));
                     } else if self.timeline.hit_header(m.column, m.row) {
                         self.timeline.toggle_collapse();
                     } else if let Some(idx) = self.timeline.row_at(m.row)
@@ -2321,7 +1832,7 @@ impl App {
                 if rect_contains(self.dependencies.last_area, m.column, m.row) {
                     if rect_contains(self.dependencies.last_scrollbar, m.column, m.row) {
                         self.dependencies.scroll_to_bar_y(m.row);
-                        self.deps_scrollbar_drag = true;
+                        self.gesture = Some(Gesture::Scrollbar(Bar::Dependencies));
                     } else if self.dependencies.hit_header(m.column, m.row) {
                         self.dependencies.toggle_collapse();
                     }
@@ -2335,7 +1846,7 @@ impl App {
                 if rect_contains(self.outline.last_area, m.column, m.row) {
                     if rect_contains(self.outline.last_scrollbar, m.column, m.row) {
                         self.outline.scroll_to_bar_y(m.row);
-                        self.outline_scrollbar_drag = true;
+                        self.gesture = Some(Gesture::Scrollbar(Bar::Outline));
                     } else if self.outline.hit_header(m.column, m.row) {
                         self.outline.toggle_collapse();
                     } else if let Some(idx) = self.outline.row_at(m.row)
@@ -2385,6 +1896,17 @@ impl App {
                 if self.bottom_panel_tab == BottomPanelTab::Output
                     && rect_contains(self.output.last_area, m.column, m.row)
                 {
+                    // The log's scrollbar jumps on a press and follows a
+                    // drag (#2848). An open channel list can cover the
+                    // bar's column, and then the press is the list's.
+                    if !self.output.dropdown_open()
+                        && rect_contains(self.output.last_scrollbar, m.column, m.row)
+                    {
+                        self.focus_pane(Pane::Terminal);
+                        self.output.scroll_to_bar_y(m.row);
+                        self.gesture = Some(Gesture::Scrollbar(Bar::Output));
+                        return;
+                    }
                     if !self.output.click(m.column, m.row) {
                         self.focus_pane(Pane::Terminal);
                     }
@@ -2398,6 +1920,14 @@ impl App {
                     && rect_contains(self.problems.last_area, m.column, m.row)
                 {
                     use crate::widgets::problems::ProblemHit;
+                    // The list's scrollbar jumps on a press and follows a
+                    // drag (#2848).
+                    if rect_contains(self.problems.last_scrollbar, m.column, m.row) {
+                        self.focus_pane(Pane::Terminal);
+                        self.problems.scroll_to_bar_y(m.row);
+                        self.gesture = Some(Gesture::Scrollbar(Bar::Problems));
+                        return;
+                    }
                     // Toolbar buttons (severity filter / group toggle) consume
                     // the click before it resolves to a row.
                     if self.problems.click(m.column, m.row) {
@@ -2566,7 +2096,7 @@ impl App {
                     // two files in the Explorer.
                     let in_splitter_x_range = self.sidebar_splitter_x.is_none_or(|x| m.column >= x);
                     if in_splitter_x_range && (m.row == y || m.row == y.saturating_sub(1)) {
-                        self.splitter_drag = Some(SplitterDrag::Terminal);
+                        self.gesture = Some(Gesture::Splitter(SplitterDrag::Terminal));
                         return;
                     }
                 }
@@ -2589,35 +2119,35 @@ impl App {
                 if in_tree_scrollbar {
                     self.focus_pane(Pane::Tree);
                     self.tree.scroll_to_bar_y(m.row);
-                    self.scrollbar_drag = Some(Pane::Tree);
+                    self.gesture = Some(Gesture::Scrollbar(Bar::Explorer));
                     self.tree_click.clear();
                     return;
                 }
                 if in_remote_scrollbar {
                     self.focus_pane(Pane::Tree);
                     self.remote.scroll_to_bar_y(m.row);
-                    self.scrollbar_drag = Some(Pane::Tree);
+                    self.gesture = Some(Gesture::Scrollbar(Bar::Remote));
                     self.tree_click.clear();
                     return;
                 }
                 if in_search_scrollbar {
                     self.focus_pane(Pane::Tree);
                     self.search.scroll_to_bar_y(m.row);
-                    self.scrollbar_drag = Some(Pane::Tree);
+                    self.gesture = Some(Gesture::Scrollbar(Bar::Search));
                     self.tree_click.clear();
                     return;
                 }
                 if rect_contains(self.minimap_img_rect, m.column, m.row) {
                     self.focus_pane(Pane::Editor);
                     self.minimap_scroll_to_row(m.row);
-                    self.minimap_drag = true;
+                    self.gesture = Some(Gesture::Minimap);
                     self.editor_click.clear();
                     return;
                 }
                 if in_editor_scrollbar {
                     self.focus_pane(Pane::Editor);
                     self.editor.scroll_to_bar_y(m.row);
-                    self.scrollbar_drag = Some(Pane::Editor);
+                    self.gesture = Some(Gesture::Scrollbar(Bar::Editor));
                     self.editor_click.clear();
                     self.poke_cursor();
                     return;
@@ -2625,7 +2155,7 @@ impl App {
                 if in_editor_hscrollbar {
                     self.focus_pane(Pane::Editor);
                     self.editor.scroll_to_bar_x(m.column);
-                    self.editor_hscrollbar_drag = true;
+                    self.gesture = Some(Gesture::EditorHScrollbar);
                     self.editor_click.clear();
                     self.poke_cursor();
                     return;
@@ -2711,7 +2241,7 @@ impl App {
                     if rect_contains(self.commit_graph.last_area, m.column, m.row) {
                         if rect_contains(self.commit_graph.last_scrollbar, m.column, m.row) {
                             self.commit_graph.scroll_to_bar_y(m.row);
-                            self.graph_scrollbar_drag = true;
+                            self.gesture = Some(Gesture::Scrollbar(Bar::CommitGraph));
                         } else if self.commit_graph.hit_header(m.column, m.row) {
                             self.commit_graph.toggle_collapse();
                         } else if let Some(row) = self.commit_graph.row_index_at(m.row) {
@@ -2728,6 +2258,14 @@ impl App {
                                 self.open_commit_patch(&hash, &short);
                             }
                         }
+                        return;
+                    }
+                    // The change list's scrollbar jumps on a press and
+                    // follows a drag, as the COMMITS graph's does (#2860).
+                    if rect_contains(self.source_control.last_scrollbar, m.column, m.row) {
+                        self.source_control.scroll_to_bar_y(m.row);
+                        self.gesture = Some(Gesture::Scrollbar(Bar::SourceControl));
+                        self.tree_click.clear();
                         return;
                     }
                     if let Some(root) = self.source_control.click_repository(m.column, m.row) {
@@ -2818,11 +2356,19 @@ impl App {
                     if self.run_debug.debug_active {
                         if let Some(control) = self.run_debug.debug_control_at(m.column, m.row) {
                             self.run_debug_control(control);
-                        } else if let Some(widx) = self.run_debug.watch_remove_at(m.column, m.row) {
+                        } else if let Some(widx) =
+                            self.run_debug
+                                .watch_remove_at(m.column, m.row, &self.watch_exprs)
+                        {
                             self.remove_watch_expression(widx);
                             self.refresh_debug_panel();
                         } else if let Some(idx) = self.run_debug.debug_row_at(m.row) {
+                            self.run_debug.put_row_cursor(idx);
                             self.debug_panel_click(idx);
+                        } else if self.run_debug.prompt_at(m.column, m.row) {
+                            // The prompt takes the keys back (#2748), so
+                            // Backspace and Enter edit and run what is typed.
+                            self.run_debug.row_cursor = None;
                         }
                     } else if self.run_debug.click_button(m.column, m.row) {
                         self.run_debug_button_action();
@@ -2875,7 +2421,7 @@ impl App {
                     // Empty space does nothing.
                     if rect_contains(self.testing.last_scrollbar, m.column, m.row) {
                         self.testing.scroll_to_bar_y(m.row);
-                        self.testing_scrollbar_drag = true;
+                        self.gesture = Some(Gesture::Scrollbar(Bar::Testing));
                     } else if rect_contains(self.testing.last_watch_all, m.column, m.row) {
                         self.toggle_test_watch(crate::testing::watch::WatchScope::All);
                     } else if rect_contains(self.testing.last_cover_all, m.column, m.row) {
@@ -3290,15 +2836,8 @@ impl App {
                     // text runs they cover), which is what hyperref/beamer
                     // emit. A non-link click just focuses the pane, above.
                     if self.editor.image.as_ref().is_some_and(|i| i.pdf.is_some()) {
-                        match self.pdf_link_target_at(m.column, m.row) {
-                            Some(crate::pdf::LinkTarget::Url(url)) => {
-                                self.status = match open_url(&url) {
-                                    Ok(()) => format!("Opened {url}"),
-                                    Err(e) => format!("Could not open {url}: {e}"),
-                                };
-                            }
-                            Some(crate::pdf::LinkTarget::Page(page)) => self.jump_pdf_page(page),
-                            None => {}
+                        if let Some(target) = self.pdf_link_target_at(m.column, m.row) {
+                            self.follow_pdf_link(target);
                         }
                         return;
                     }
@@ -3418,7 +2957,7 @@ impl App {
                         && let Some(line0) = self.editor.breakpoint_lane_line_at(m.column, m.row)
                     {
                         self.debug_toggle_breakpoint_line(line0 + 1);
-                        self.breakpoint_lane_press = true;
+                        self.gesture = Some(Gesture::BreakpointLane);
                         self.poke_cursor();
                         return;
                     }
@@ -3603,77 +3142,8 @@ impl App {
                     }
                     return;
                 }
-                if let Some(kind) = self.splitter_drag.clone() {
-                    self.handle_splitter_drag(kind, m.column, m.row);
-                    return;
-                }
-                if self.minimap_drag {
-                    self.minimap_scroll_to_row(m.row);
-                    return;
-                }
-                if self.editor_hscrollbar_drag {
-                    self.editor.scroll_to_bar_x(m.column);
-                    self.poke_cursor();
-                    return;
-                }
-                // The lane press owns its gesture: no selection drag (#1544).
-                if self.breakpoint_lane_press {
-                    return;
-                }
-                if self.outline_scrollbar_drag {
-                    self.outline.scroll_to_bar_y(m.row);
-                    return;
-                }
-                if self.secondary_outline_scrollbar_drag {
-                    self.with_secondary_outline(|o| o.scroll_to_bar_y(m.row));
-                    return;
-                }
-                if self.open_editors_scrollbar_drag {
-                    self.open_editors.scroll_to_bar_y(m.row);
-                    return;
-                }
-                if self.timeline_scrollbar_drag {
-                    self.timeline.scroll_to_bar_y(m.row);
-                    return;
-                }
-                if self.deps_scrollbar_drag {
-                    self.dependencies.scroll_to_bar_y(m.row);
-                    return;
-                }
-                if self.testing_scrollbar_drag {
-                    self.testing.scroll_to_bar_y(m.row);
-                    return;
-                }
-                if self.graph_scrollbar_drag {
-                    self.commit_graph.scroll_to_bar_y(m.row);
-                    return;
-                }
-                if let Some(pane) = self.scrollbar_drag {
-                    match pane {
-                        Pane::Tree => match self.sidebar_view {
-                            SidebarView::Explorer => {
-                                self.tree.scroll_to_bar_y(m.row);
-                            }
-                            SidebarView::Remote => {
-                                self.remote.scroll_to_bar_y(m.row);
-                            }
-                            SidebarView::SourceControl => {
-                                self.source_control.scroll_to_bar_y(m.row);
-                            }
-                            SidebarView::Search => {
-                                self.search.scroll_to_bar_y(m.row);
-                            }
-                            SidebarView::RunDebug => {}
-                            SidebarView::Extensions => {}
-                            SidebarView::Testing => {}
-                            SidebarView::CodeQL => {}
-                        },
-                        Pane::Editor => {
-                            self.editor.scroll_to_bar_y(m.row);
-                            self.poke_cursor();
-                        }
-                        Pane::Terminal => {}
-                    }
+                if let Some(gesture) = self.gesture.clone() {
+                    self.drag_gesture(gesture, m.column, m.row);
                     return;
                 }
                 // Some terminals emit a Drag at the same cell as the Down even
@@ -3975,40 +3445,7 @@ impl App {
                     self.editor.end_box_select();
                     return;
                 }
-                if self.splitter_drag.take().is_some() {
-                    return;
-                }
-                if std::mem::take(&mut self.minimap_drag) {
-                    return;
-                }
-                if self.scrollbar_drag.take().is_some() {
-                    return;
-                }
-                if std::mem::take(&mut self.editor_hscrollbar_drag) {
-                    return;
-                }
-                if std::mem::take(&mut self.breakpoint_lane_press) {
-                    return;
-                }
-                if std::mem::take(&mut self.outline_scrollbar_drag) {
-                    return;
-                }
-                if std::mem::take(&mut self.secondary_outline_scrollbar_drag) {
-                    return;
-                }
-                if std::mem::take(&mut self.open_editors_scrollbar_drag) {
-                    return;
-                }
-                if std::mem::take(&mut self.timeline_scrollbar_drag) {
-                    return;
-                }
-                if std::mem::take(&mut self.deps_scrollbar_drag) {
-                    return;
-                }
-                if std::mem::take(&mut self.testing_scrollbar_drag) {
-                    return;
-                }
-                if std::mem::take(&mut self.graph_scrollbar_drag) {
+                if self.gesture.take().is_some() {
                     return;
                 }
                 if let Some(drag) = self.tree_drag.take() {

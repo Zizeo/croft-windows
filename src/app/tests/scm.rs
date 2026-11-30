@@ -136,6 +136,58 @@ fn clicking_an_scm_entry_below_a_stale_tree_last_area_still_selects_and_opens() 
     );
 }
 
+/// #2860: Source Control's change list draws a scrollbar once its rows
+/// outgrow the panel, and the bar answers the mouse as every other one
+/// does: a press on the track jumps the list there, and dragging the thumb
+/// keeps it under the pointer.
+#[test]
+fn pressing_and_dragging_the_change_list_scrollbar_scrolls_the_list() {
+    use crate::git::{ChangeEntry, ChangeKind};
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::SourceControl);
+    // After set_sidebar_view, whose refresh reads the (empty) live status.
+    app.source_control.status.in_repo = true;
+    app.source_control.status.branch = Some("main".into());
+    app.source_control.entries = (0..80)
+        .map(|i| ChangeEntry {
+            path: format!("file{i:02}.py"),
+            kind: ChangeKind::Untracked,
+            ..Default::default()
+        })
+        .collect();
+    let backend = ratatui::backend::TestBackend::new(80, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let bar = app.source_control.last_scrollbar;
+    assert!(
+        bar.width > 0 && bar.height > 2,
+        "80 changes in a 30-row window must draw a scrollbar"
+    );
+    assert_eq!(app.source_control.scroll, 0, "the list starts at the top");
+
+    // A press near the track's foot jumps the list toward its end.
+    let foot = bar.y + bar.height - 1;
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, foot));
+    term.draw(|f| app.render(f)).unwrap();
+    let jumped = app.source_control.scroll;
+    assert!(
+        jumped > 20,
+        "a press on the scrollbar's foot must jump the list down, but it scrolled {jumped} rows"
+    );
+
+    // Dragging the thumb back to the top follows the pointer up.
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), bar.x, bar.y));
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.source_control.scroll, 0,
+        "dragging the thumb to the track's top must bring the first rows back"
+    );
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), bar.x, bar.y));
+}
+
 #[test]
 fn click_on_a_deleted_source_control_entry_opens_unified_diff_with_head_lines_all_removed() {
     // A file that's tracked in HEAD but missing from the working
@@ -179,7 +231,7 @@ fn click_on_a_deleted_source_control_entry_opens_unified_diff_with_head_lines_al
     assert!(
         diff.rows
             .iter()
-            .all(|r| matches!(r, crate::widgets::diff::DiffRow::Removed { .. })),
+            .all(|r| matches!(r, crate::diff::DiffRow::Removed { .. })),
         "every visible row must be Removed so the whole pane paints red"
     );
 }
@@ -705,8 +757,7 @@ fn mouse_wheel_over_the_commits_graph_scrolls_it() {
             age_secs: 0,
         })
         .collect();
-    app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(commits));
+    app.commit_graph.set_rows(crate::git::layout_graph(commits));
 
     let backend = ratatui::backend::TestBackend::new(100, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -817,7 +868,7 @@ fn a_commit_graph_fetch_whose_thread_crashed_lets_the_next_one_run() {
             || -> (
                 std::path::PathBuf,
                 Option<String>,
-                Vec<crate::widgets::commit_graph::GraphRow>,
+                Vec<crate::git::GraphRow>,
             ) { panic!("the fetch crashed (on purpose, in a test)") },
         )
         .unwrap(),
@@ -860,8 +911,7 @@ fn commits_graph_scrollbar_thumb_drag_follows_the_pointer() {
             age_secs: 0,
         })
         .collect();
-    app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(commits));
+    app.commit_graph.set_rows(crate::git::layout_graph(commits));
 
     let backend = ratatui::backend::TestBackend::new(100, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
@@ -1785,7 +1835,7 @@ fn a_rebase_names_the_branch_being_rebased() {
         panel.set_status(st, Vec::new());
         let area = ratatui::layout::Rect::new(0, 0, 60, 12);
         let mut buf = ratatui::buffer::Buffer::empty(area);
-        ratatui::widgets::Widget::render(&mut panel, area, &mut buf);
+        panel.draw(&crate::widgets::view_cx::ViewCx::default(), area, &mut buf);
         let panel_text: String = (0..area.height)
             .flat_map(|y| (0..area.width).map(move |x| (x, y)))
             .map(|xy| buf[xy].symbol())
@@ -3348,11 +3398,11 @@ fn tab_steps_through_source_control_message_list_and_commits() {
     // One stop has the keys at a time: the message box shows no caret
     // while COMMITS has them.
     draw(&mut app, 120, 40);
-    assert_eq!(app.source_control.cursor_screen_pos(), None);
+    assert_eq!(app.source_control.cursor_screen_pos(true), None);
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     assert_eq!(at(&app), "message");
     draw(&mut app, 120, 40);
-    assert!(app.source_control.cursor_screen_pos().is_some());
+    assert!(app.source_control.cursor_screen_pos(true).is_some());
     press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
     assert_eq!(at(&app), "commits");
     press(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
@@ -4299,7 +4349,7 @@ fn focused_source_control_input_drives_a_visible_caret_at_the_message_cursor() {
     );
     let (cx, cy) = app
         .source_control
-        .cursor_screen_pos()
+        .cursor_screen_pos(true)
         .expect("focused SC panel must expose a caret cell");
     let r = app.source_control.last_input_area;
     assert!(
@@ -4558,8 +4608,8 @@ fn a_stale_commit_graph_scrollbar_rect_cannot_deaden_the_splitter() {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(
-        app.splitter_drag,
-        Some(SplitterDrag::Sidebar),
+        app.gesture,
+        Some(Gesture::Splitter(SplitterDrag::Sidebar)),
         "a stale graph scrollbar rect must not deaden the seam outside Source Control"
     );
     app.handle_mouse(crossterm::event::MouseEvent {
@@ -4577,7 +4627,7 @@ fn a_stale_commit_graph_scrollbar_rect_cannot_deaden_the_splitter() {
         modifiers: KeyModifiers::NONE,
     });
     assert!(
-        app.splitter_drag.is_none(),
+        !matches!(app.gesture, Some(Gesture::Splitter(_))),
         "the live graph scrollbar keeps its exemption from the grab zone"
     );
 }
@@ -5113,9 +5163,7 @@ fn commit_graph_app(p: &std::path::Path) -> App {
     app.show_tree = true;
     app.source_control.status.in_repo = true;
     app.commit_graph
-        .set_rows(crate::widgets::commit_graph::layout_graph(
-            crate::git::commit_graph(p, 100),
-        ));
+        .set_rows(crate::git::layout_graph(crate::git::commit_graph(p, 100)));
     draw(&mut app, 110, 44);
     app
 }
@@ -7978,7 +8026,7 @@ fn a_windows_1252_file_opens_its_source_control_diff() {
     let changed = diff
         .rows
         .iter()
-        .filter(|r| !matches!(r, crate::widgets::diff::DiffRow::Equal { .. }))
+        .filter(|r| !matches!(r, crate::diff::DiffRow::Equal { .. }))
         .count();
     assert_eq!(changed, 1, "only the added line differs");
 }

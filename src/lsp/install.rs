@@ -251,7 +251,7 @@ pub fn resolve_managed(
                 // vtsls is a Node script; its `env node` shebang needs node on
                 // the spawned process's PATH, which (for version managers) means
                 // the discovered node dir, not croft's inherited PATH.
-                let extra: Vec<PathBuf> = node_path_prepend().into_iter().collect();
+                let extra: Vec<PathBuf> = crate::node::dir().into_iter().collect();
                 return Some((resolved, extra));
             }
         }
@@ -282,7 +282,10 @@ pub fn resolve_managed(
             if let Some(command) = go_command(config.name, bin, *version) {
                 let mut resolved = config.clone();
                 resolved.command = command;
-                return Some((resolved, Vec::new()));
+                // gopls runs `go` to load packages: the Go croft found, put
+                // on its PATH when croft's own does not reach it (#2807).
+                let extra = crate::proc::find::go_dir_off_path().into_iter().collect();
+                return Some((resolved, extra));
             }
         }
     }
@@ -352,7 +355,7 @@ pub fn resolve_managed_instead(
 pub fn provisioned_command(name: &str, provision: &Provision) -> Option<(String, Vec<PathBuf>)> {
     match provision {
         Provision::Npm { bin, .. } => {
-            npm_command(name, bin).map(|c| (c, node_path_prepend().into_iter().collect()))
+            npm_command(name, bin).map(|c| (c, crate::node::dir().into_iter().collect()))
         }
         Provision::Uv {
             bin,
@@ -363,9 +366,12 @@ pub fn provisioned_command(name: &str, provision: &Provision) -> Option<(String,
         Provision::Binary { bin, bin_path, .. } => {
             binary_command(name, bin, *bin_path).map(|c| (c, Vec::new()))
         }
-        Provision::Go { bin, version, .. } => {
-            go_command(name, bin, *version).map(|c| (c, Vec::new()))
-        }
+        Provision::Go { bin, version, .. } => go_command(name, bin, *version).map(|c| {
+            (
+                c,
+                crate::proc::find::go_dir_off_path().into_iter().collect(),
+            )
+        }),
     }
 }
 
@@ -374,7 +380,7 @@ pub fn provisioned_command(name: &str, provision: &Provision) -> Option<(String,
 /// npm and uv report their own missing tools once an install is tried.
 pub(crate) fn missing_installer(provision: &Provision) -> Option<&'static str> {
     match provision {
-        Provision::Go { .. } if !crate::lsp::manager::is_on_path("go") => Some("go"),
+        Provision::Go { .. } if crate::proc::find::go().is_none() => Some("go"),
         _ => None,
     }
 }
@@ -431,7 +437,12 @@ fn go_command(name: &str, bin: &str, version: Option<&str>) -> Option<String> {
 /// unset (the same guard the rest of croft uses for `~/.croft`).
 fn servers_dir() -> Option<PathBuf> {
     let home = crate::platform::env::home_dir()?;
-    Some(home.join(".croft").join("servers"))
+    Some(servers_dir_in(&home))
+}
+
+/// [`servers_dir`] under the home folder `home`.
+fn servers_dir_in(home: &Path) -> PathBuf {
+    home.join(".croft").join("servers")
 }
 
 /// Directory `npm install --prefix` targets for a given server.
@@ -614,9 +625,7 @@ fn versioned_on_path(bin: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
             let Ok(full) = std::path::absolute(entry.path()) else {
                 continue;
             };
-            if crate::lsp::manager::is_executable_file(&full)
-                && best.as_ref().is_none_or(|(k, _)| key > *k)
-            {
+            if crate::proc::find::runnable(&full) && best.as_ref().is_none_or(|(k, _)| key > *k) {
                 best = Some((key, full));
             }
         }
@@ -908,18 +917,9 @@ fn digest_verdict(sha256: &[(&str, &str)], key: &str, bytes: &[u8]) -> Result<()
     // Such a manifest is a mistake and is refused, as a partial map is.
     match sha256.iter().find(|(k, _)| *k == key) {
         None => Err("the manifest's digest list does not cover this platform's download"),
-        Some((_, expected)) if sha256_matches(bytes, expected) => Ok(()),
+        Some((_, expected)) if crate::net::sha256_matches(bytes, expected) => Ok(()),
         Some(_) => Err("checksum mismatch"),
     }
-}
-
-/// Whether `bytes` hash to `expected` (hex SHA-256, either case). An empty
-/// or malformed expectation never matches: a gate that passes on a typo is
-/// no gate.
-pub(crate) fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
-    use sha2::Digest;
-    let expected = expected.trim().to_ascii_lowercase();
-    expected.len() == 64 && format!("{:x}", sha2::Sha256::digest(bytes)) == expected
 }
 
 /// First regular file named `name` under `dir`, depth-first. Links are
@@ -1161,11 +1161,13 @@ pub fn ensure_in_background(config: &ServerConfig, provision: &Provision) {
 /// pinned release needs one (unless `GOTOOLCHAIN=local` forbids it, which
 /// fails here with go's own explanation in the log and OUTPUT).
 fn run_go_install(name: &'static str, language: Language, package: &str, version: Option<&str>) {
-    if !crate::lsp::manager::is_on_path("go") {
+    // The Go the Testing view runs, found where its installers put it too
+    // (#2807): not on croft's PATH is no reason to say Go is missing.
+    let Some(go) = crate::proc::find::go() else {
         log_file::log(&format!("lsp[{name}] cannot auto-install: no `go` found"));
         set_status(format!("{name} unavailable: install Go (go not found)"));
         return;
-    }
+    };
     let Some(gobin) = servers_dir().map(|d| go_bin_dir(&d, name, version)) else {
         return;
     };
@@ -1184,7 +1186,7 @@ fn run_go_install(name: &'static str, language: Language, package: &str, version
         &format!("{name}: go install {spec}"),
     );
     set_status(format!("Installing {name} (go install)"));
-    let output = Command::new("go")
+    let output = Command::new(&go)
         .arg("install")
         .arg(&spec)
         .env("GOBIN", &gobin)
@@ -1199,7 +1201,7 @@ fn run_npm_install(name: &'static str, language: Language, package: &str, versio
     let Some(prefix) = npm_prefix(name) else {
         return;
     };
-    if !node_available() {
+    if !crate::node::available() {
         log_file::log(&format!(
             "lsp[{name}] cannot auto-install: no `node`/`npm` found"
         ));
@@ -1215,7 +1217,7 @@ fn run_npm_install(name: &'static str, language: Language, package: &str, versio
         ));
         return;
     }
-    let extra = node_path_prepend();
+    let extra = crate::node::dir();
     let npm: PathBuf = match &extra {
         Some(dir) => crate::platform::env::executable_in_dir(dir, "npm")
             .unwrap_or_else(|| dir.join(if cfg!(windows) { "npm.cmd" } else { "npm" })),
@@ -1226,13 +1228,15 @@ fn run_npm_install(name: &'static str, language: Language, package: &str, versio
     let spec = npm_spec(package, version);
     log_file::log(&format!("lsp[{name}] installing {spec} into {prefix:?}"));
     set_status(format!("Installing {name}"));
-    let output = Command::new(&npm)
-        .arg("install")
-        .arg("--prefix")
-        .arg(&prefix)
-        .arg(&spec)
-        .env("PATH", augmented_path(extra.as_deref()))
-        .output();
+    let output = crate::node::put(
+        Command::new(&npm)
+            .arg("install")
+            .arg("--prefix")
+            .arg(&prefix)
+            .arg(&spec),
+        extra.as_deref(),
+    )
+    .output();
     finish_install(name, language, output);
 }
 
@@ -1415,15 +1419,27 @@ fn uv_dist_dir() -> Option<PathBuf> {
 /// won't have those on PATH. `None` when uv isn't installed anywhere croft
 /// looks.
 pub(crate) fn uv_program() -> Option<PathBuf> {
-    if let Some(cmd) = crate::lsp::manager::resolve_command_on_path("uv") {
-        return Some(PathBuf::from(cmd));
+    let home = crate::platform::env::home_dir();
+    uv_program_on(home.as_deref(), std::env::var_os("PATH").as_deref())
+}
+
+/// [`uv_program`] for the home folder `home` and the `PATH` value
+/// `path_var`. The Python debugger builds its venv with it too (#2804).
+pub(crate) fn uv_program_on(
+    home: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(found) = crate::proc::find::on_path_in("uv", path_var) {
+        return Some(if cfg!(windows) {
+            found
+        } else {
+            PathBuf::from("uv")
+        });
     }
     let uv_bin = format!("uv{}", std::env::consts::EXE_SUFFIX);
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dist) = uv_dist_dir() {
-        candidates.push(dist.join(&uv_bin));
-    }
-    if let Some(home) = crate::platform::env::home_dir() {
+    if let Some(home) = home {
+        candidates.push(servers_dir_in(home).join("uv-dist").join(&uv_bin));
         candidates.push(home.join(".local").join("bin").join(&uv_bin));
         candidates.push(home.join(".cargo").join("bin").join(&uv_bin));
     }
@@ -1432,7 +1448,9 @@ pub(crate) fn uv_program() -> Option<PathBuf> {
         candidates.push(PathBuf::from("/opt/homebrew/bin/uv"));
         candidates.push(PathBuf::from("/usr/local/bin/uv"));
     }
-    candidates.into_iter().find(|p| p.is_file())
+    candidates
+        .into_iter()
+        .find(|p| crate::proc::find::runnable(p))
 }
 
 /// Return a usable `uv`, bootstrapping it via the official installer if the box
@@ -1572,320 +1590,6 @@ fn bootstrap_uv() -> Option<PathBuf> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// node discovery (needed by the npm backend and by spawning vtsls).
-// ---------------------------------------------------------------------------
-
-/// A directory to PREPEND to PATH so a non-shell `exec` can find `node`/`npm`,
-/// or `None` when `node` is already on croft's PATH (nothing to add) or none
-/// could be discovered. Cached: discovery runs at most once.
-///
-/// Version managers (nvm, fnm, asdf, volta) keep node off croft's inherited
-/// PATH (they add it only when a shell sources its init files). croft is exec'd
-/// without a shell, so [`discover_node_dir`] finds it — first by reading the
-/// well-known on-disk layouts, then by asking the user's shell in a detached
-/// session that can't touch croft's terminal.
-pub(crate) fn node_path_prepend() -> Option<PathBuf> {
-    static NODE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    NODE_DIR
-        .get_or_init(|| {
-            if crate::lsp::manager::is_on_path("node") && crate::lsp::manager::is_on_path("npm") {
-                return None;
-            }
-            discover_node_dir()
-        })
-        .clone()
-}
-
-/// True when croft can find a usable `node` + `npm`, either already on PATH or
-/// via the discovered version-manager directory.
-fn node_available() -> bool {
-    (crate::lsp::manager::is_on_path("node") && crate::lsp::manager::is_on_path("npm"))
-        || node_path_prepend().is_some()
-}
-
-/// Find a directory containing real `node` + `npm` binaries.
-///
-/// Fast path first: read the well-known on-disk layouts (nvm versions dir,
-/// Volta, Homebrew) with no process spawn. Universal fallback: ask the user's
-/// own login+interactive shell where `node` resolves — detached from croft's
-/// controlling terminal so it can never do tty job control. The fallback is
-/// what makes fnm / asdf / volta-shim / custom setups work, not just the ones
-/// with a guessable directory.
-fn discover_node_dir() -> Option<PathBuf> {
-    if let Some(dir) = nvm_node_dir() {
-        return Some(dir);
-    }
-    #[cfg(windows)]
-    if let Some(dir) = fnm_node_dir() {
-        return Some(dir);
-    }
-    if let Some(dir) = well_known_node_dirs().into_iter().find(|dir| {
-        crate::platform::env::executable_in_dir(dir, "node").is_some()
-            && crate::platform::env::executable_in_dir(dir, "npm").is_some()
-    }) {
-        return Some(dir);
-    }
-    detached_shell_node_dir()
-}
-
-/// Marker the probe wraps `process.execPath` in, so the real path is
-/// recoverable even if the user's shell init prints noise to stdout first.
-const NODE_PROBE_MARKER: &str = "__CROFT_NODE__";
-
-/// Ask the user's login+interactive shell where `node` lives, detached from
-/// croft's controlling terminal. Runs `node -e` (so it works whether `node` is
-/// a real binary or a version-manager shell function) and reports the absolute
-/// `process.execPath`. Returns its directory.
-///
-/// SAFETY / why detached: an interactive shell does terminal job control
-/// (`tcsetpgrp`) on its controlling tty. Sharing croft's tty would background
-/// croft and corrupt the terminal. `setsid` in `pre_exec` puts the child in a
-/// brand-new session with NO controlling terminal, so it physically cannot
-/// touch croft's tty; stdin is `/dev/null` and stdout is captured. A timeout
-/// guards against a pathological init file that never returns.
-fn detached_shell_node_dir() -> Option<PathBuf> {
-    use std::sync::mpsc;
-    use std::time::Duration;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(run_detached_node_probe());
-    });
-    match rx.recv_timeout(Duration::from_secs(15)) {
-        Ok(result) => result,
-        Err(_) => {
-            log_file::log("lsp[vtsls] node shell-probe timed out");
-            None
-        }
-    }
-}
-
-fn run_detached_node_probe() -> Option<PathBuf> {
-    let out = node_probe_command().output().ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let path = parse_node_probe(&stdout)?;
-    let node = Path::new(path);
-    if !node.is_file() {
-        return None;
-    }
-    node.parent().map(Path::to_path_buf)
-}
-
-/// The shell probe that asks where `node` lives: the user's login+interactive
-/// shell runs `node -e` and prints `process.execPath` after
-/// [`NODE_PROBE_MARKER`], detached from croft's terminal (see
-/// [`detached_shell_node_dir`] for why). Its stdout is read with
-/// [`parse_node_probe`]. Shared by the language-server install and the
-/// JavaScript debugger, so neither can run the shell attached (#2064).
-pub(crate) fn node_probe_command() -> Command {
-    #[cfg(unix)]
-    {
-        let shell = std::env::var_os("SHELL").unwrap_or_else(|| OsString::from("/bin/sh"));
-        let script =
-            format!("node -e 'process.stdout.write(\"{NODE_PROBE_MARKER}\"+process.execPath)'");
-        detached_shell(&shell, &script)
-    }
-    #[cfg(windows)]
-    {
-        use std::process::Stdio;
-        let shell = crate::platform::env::resolve_on_path("pwsh")
-            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
-        let script =
-            format!("node -e 'process.stdout.write(\"{NODE_PROBE_MARKER}\"+process.execPath)'");
-        let mut cmd = Command::new(shell);
-        // Load PowerShell profiles so fnm/volta/custom PATH hooks take effect.
-        cmd.args(["-Command", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        crate::platform::process::detach_from_tty(&mut cmd);
-        cmd
-    }
-}
-
-/// `shell -l -i -c script` with stdin `/dev/null`, stdout piped and stderr
-/// discarded, detached from croft's controlling terminal so the interactive
-/// shell's job control can never reach croft's tty.
-#[cfg(unix)]
-fn detached_shell(shell: &std::ffi::OsStr, script: &str) -> Command {
-    use std::process::Stdio;
-
-    let mut cmd = Command::new(shell);
-    cmd.args(["-l", "-i", "-c", script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::platform::process::detach_from_tty(&mut cmd);
-    cmd
-}
-
-/// Recover the node path from probe stdout: the absolute path written right
-/// after the last marker. Returns `None` if the marker is absent (the probe
-/// didn't run node) or the text after it isn't an absolute path. Tolerates
-/// arbitrary shell-init noise printed before the marker.
-pub(crate) fn parse_node_probe(stdout: &str) -> Option<&str> {
-    let after = &stdout[stdout.rfind(NODE_PROBE_MARKER)? + NODE_PROBE_MARKER.len()..];
-    let path = after.trim();
-    let is_unix_abs = path.starts_with('/');
-    let is_win_abs = path.len() >= 3
-        && path.as_bytes()[0].is_ascii_alphabetic()
-        && path.as_bytes()[1] == b':'
-        && matches!(path.as_bytes()[2], b'\\' | b'/');
-    ((is_unix_abs || is_win_abs) && !path.is_empty()).then_some(path)
-}
-
-/// Highest installed nvm node's bin dir (`$NVM_DIR/versions/node/vX.Y.Z/bin` on
-/// Unix, plus `%NVM_HOME%\vX.Y.Z` on Windows for nvm-windows).
-fn nvm_node_dir() -> Option<PathBuf> {
-    let nvm = std::env::var_os("NVM_DIR")
-        .map(PathBuf::from)
-        .or_else(|| crate::platform::env::home_dir().map(|h| h.join(".nvm")));
-    if let Some(dir) = nvm.and_then(|root| nvm_node_dir_in(&root.join("versions").join("node"))) {
-        return Some(dir);
-    }
-    #[cfg(windows)]
-    {
-        let nvm_home = std::env::var_os("NVM_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("nvm")));
-        if let Some(root) = nvm_home
-            && let Some(dir) = nvm_windows_node_dir_in(&root)
-        {
-            return Some(dir);
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-fn windows_versioned_node_dir_in(versions: &Path, sub: Option<&str>) -> Option<PathBuf> {
-    let mut best: Option<((u64, u64, u64), PathBuf)> = None;
-    for entry in std::fs::read_dir(versions).ok()?.flatten() {
-        let dir = match sub {
-            Some(s) => entry.path().join(s),
-            None => entry.path(),
-        };
-        if crate::platform::env::executable_in_dir(&dir, "node").is_none()
-            || crate::platform::env::executable_in_dir(&dir, "npm").is_none()
-        {
-            continue;
-        }
-        let version = parse_node_version(&entry.file_name().to_string_lossy());
-        if best.as_ref().is_none_or(|(b, _)| version > *b) {
-            best = Some((version, dir));
-        }
-    }
-    best.map(|(_, dir)| dir)
-}
-
-#[cfg(windows)]
-fn nvm_windows_node_dir_in(versions: &Path) -> Option<PathBuf> {
-    windows_versioned_node_dir_in(versions, None)
-}
-
-#[cfg(windows)]
-fn fnm_node_dir_in(versions: &Path) -> Option<PathBuf> {
-    windows_versioned_node_dir_in(versions, Some("installation"))
-}
-
-#[cfg(windows)]
-fn fnm_node_dir() -> Option<PathBuf> {
-    let candidates = [
-        std::env::var_os("FNM_DIR").map(|p| PathBuf::from(p).join("node-versions")),
-        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("fnm").join("node-versions")),
-        std::env::var_os("LOCALAPPDATA")
-            .map(|p| PathBuf::from(p).join("fnm").join("node-versions")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .find_map(|root| fnm_node_dir_in(&root))
-}
-
-/// Pure core of [`nvm_node_dir`], split out so it's testable against a temp
-/// directory without reading `$NVM_DIR`.
-fn nvm_node_dir_in(versions: &Path) -> Option<PathBuf> {
-    let mut best: Option<((u64, u64, u64), PathBuf)> = None;
-    for entry in std::fs::read_dir(versions).ok()?.flatten() {
-        let bin = entry.path().join("bin");
-        if crate::platform::env::executable_in_dir(&bin, "node").is_none() {
-            continue;
-        }
-        let version = parse_node_version(&entry.file_name().to_string_lossy());
-        if best.as_ref().is_none_or(|(b, _)| version > *b) {
-            best = Some((version, bin));
-        }
-    }
-    best.map(|(_, bin)| bin)
-}
-
-/// Parse an nvm version dir name like `v23.7.0` into a comparable tuple;
-/// unparseable components become 0.
-fn parse_node_version(name: &str) -> (u64, u64, u64) {
-    let mut parts = name
-        .trim_start_matches('v')
-        .split('.')
-        .map(|p| p.parse::<u64>().unwrap_or(0));
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    )
-}
-
-/// Static install locations for other managers, checked after nvm.
-fn well_known_node_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(home) = crate::platform::env::home_dir() {
-        dirs.push(home.join(".volta").join("bin"));
-    }
-    #[cfg(unix)]
-    {
-        dirs.push(PathBuf::from("/opt/homebrew/bin"));
-        dirs.push(PathBuf::from("/usr/local/bin"));
-    }
-    #[cfg(windows)]
-    {
-        if let Some(symlink) = std::env::var_os("NVM_SYMLINK") {
-            dirs.push(PathBuf::from(symlink));
-        }
-        if let Some(volta) = std::env::var_os("VOLTA_HOME") {
-            dirs.push(PathBuf::from(volta).join("bin"));
-        }
-        if let Some(scoop) = std::env::var_os("SCOOP") {
-            let scoop = PathBuf::from(scoop);
-            dirs.push(scoop.join("apps").join("nodejs").join("current"));
-            dirs.push(scoop.join("apps").join("nodejs-lts").join("current"));
-        }
-        if let Some(home) = crate::platform::env::home_dir() {
-            let scoop = home.join("scoop");
-            dirs.push(scoop.join("apps").join("nodejs").join("current"));
-            dirs.push(scoop.join("apps").join("nodejs-lts").join("current"));
-        }
-        if let Some(pf) = std::env::var_os("ProgramFiles") {
-            dirs.push(PathBuf::from(pf).join("nodejs"));
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let local = PathBuf::from(local);
-            dirs.push(local.clone().join("Programs").join("nodejs"));
-            dirs.push(local.join("Volta").join("bin"));
-        }
-    }
-    dirs
-}
-
-/// Build a PATH value with `extra` prepended (so it wins over any stale entry),
-/// or the current PATH unchanged when `extra` is `None`.
-fn augmented_path(extra: Option<&Path>) -> OsString {
-    let current = std::env::var_os("PATH").unwrap_or_default();
-    let Some(dir) = extra else {
-        return current;
-    };
-    let mut dirs = vec![dir.to_path_buf()];
-    dirs.extend(std::env::split_paths(&current));
-    std::env::join_paths(dirs).unwrap_or(current)
-}
-
 /// Build a PATH value with `dirs` prepended, for spawning a managed server
 /// (e.g. so vtsls finds `node`). Returns the current PATH when `dirs` is empty.
 pub(crate) fn prepend_paths(dirs: &[PathBuf]) -> OsString {
@@ -1901,6 +1605,7 @@ pub(crate) fn prepend_paths(dirs: &[PathBuf]) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use tempfile::TempDir;
 
     #[test]
@@ -2508,32 +2213,6 @@ mod tests {
         );
     }
 
-    /// The checksum gate is the only thing between a download and an
-    /// executable; it must reject a mismatch and accept the true digest.
-    #[test]
-    fn sha256_matches_only_the_true_digest() {
-        let bytes = b"csvlens release bytes";
-        // A well-formed digest that is NOT this input's: the real one is
-        // computed below, and the two must differ for the test to mean
-        // anything.
-        let decoy = "8b0fa3ee6b2b3d3b0a0a4f3f6d2d7d5f1a4f0d6b3d5b1f0e3a4b7c2d9e8f1a0b";
-        assert!(!sha256_matches(
-            bytes,
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        ));
-        assert!(!sha256_matches(bytes, ""));
-        let real = {
-            use sha2::Digest;
-            format!("{:x}", sha2::Sha256::digest(bytes))
-        };
-        assert_ne!(real, decoy, "the decoy is not this input's digest");
-        assert!(sha256_matches(bytes, &real), "the true digest is accepted");
-        assert!(
-            sha256_matches(bytes, &real.to_uppercase()),
-            "case does not matter"
-        );
-    }
-
     #[test]
     fn npm_spec_pins_the_version_when_given() {
         assert_eq!(
@@ -2721,88 +2400,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_node_version_orders_by_semver_not_lexically() {
-        assert_eq!(parse_node_version("v23.7.0"), (23, 7, 0));
-        assert_eq!(parse_node_version("v8.17.1"), (8, 17, 1));
-        // The bug a lexical sort would hit: v8 must NOT outrank v18.
-        assert!(parse_node_version("v18.0.0") > parse_node_version("v8.17.1"));
-        assert_eq!(parse_node_version("garbage"), (0, 0, 0));
-    }
-
-    #[test]
-    fn nvm_node_dir_picks_highest_version_with_a_node_binary() {
-        let tmp = TempDir::new().unwrap();
-        let versions = tmp.path();
-        // Two versions with node, one stray dir without — highest wins.
-        for v in ["v18.19.0", "v23.7.0"] {
-            let bin = versions.join(v).join("bin");
-            std::fs::create_dir_all(&bin).unwrap();
-            let node = bin.join(if cfg!(windows) { "node.exe" } else { "node" });
-            std::fs::write(&node, b"#!/bin/sh\n").unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-        }
-        std::fs::create_dir_all(versions.join("v20.0.0")).unwrap(); // no bin/node
-        let dir = nvm_node_dir_in(versions).unwrap();
-        assert_eq!(dir, versions.join("v23.7.0").join("bin"));
-    }
-
-    #[test]
-    fn nvm_node_dir_is_none_when_no_versions_have_node() {
-        let tmp = TempDir::new().unwrap();
-        assert!(nvm_node_dir_in(tmp.path()).is_none());
-    }
-
-    #[test]
-    fn parse_node_probe_extracts_path_after_marker_ignoring_init_noise() {
-        // Shell init may print noise before the marker; the path is what
-        // follows the last marker.
-        let stdout = "Welcome to your shell!\nnvm loaded\n__CROFT_NODE__/Users/x/.nvm/versions/node/v23.7.0/bin/node";
-        assert_eq!(
-            parse_node_probe(stdout),
-            Some("/Users/x/.nvm/versions/node/v23.7.0/bin/node")
-        );
-    }
-
-    #[test]
-    fn parse_node_probe_rejects_missing_marker_or_non_absolute() {
-        assert_eq!(parse_node_probe("no marker here"), None);
-        assert_eq!(parse_node_probe("__CROFT_NODE__"), None);
-        assert_eq!(parse_node_probe("__CROFT_NODE__relative/path"), None);
-    }
-
-    /// The node probe's shell leads a session of its own (#2064), so it has
-    /// no controlling terminal and its job control cannot reach croft's.
-    /// Read from the shell's own `/proc/<pid>/stat`: `pid (comm) state ppid
-    /// pgrp session ...`.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_node_probe_shell_runs_in_a_session_of_its_own() {
-        let home = tempfile::tempdir().unwrap();
-        let out = detached_shell(
-            std::ffi::OsStr::new("/bin/sh"),
-            "printf __STAT__; cat /proc/$$/stat",
-        )
-        .env("HOME", home.path())
-        .env_remove("ENV")
-        .output()
-        .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stat = &stdout[stdout.rfind("__STAT__").expect("the probe ran") + "__STAT__".len()..];
-        let pid: i32 = stat.split_whitespace().next().unwrap().parse().unwrap();
-        let after_comm: Vec<&str> = stat[stat.rfind(')').unwrap() + 1..]
-            .split_whitespace()
-            .collect();
-        let session: i32 = after_comm[3].parse().unwrap();
-        assert_eq!(session, pid, "the shell leads its own session: {stat}");
-        let ours = unsafe { libc::getsid(0) };
-        assert_ne!(session, ours, "not croft's session");
-    }
-
-    #[test]
     fn prepend_paths_puts_the_extra_dir_first() {
         let dir = PathBuf::from("/opt/croft-test/node/bin");
         let result = prepend_paths(std::slice::from_ref(&dir));
@@ -2818,43 +2415,6 @@ mod tests {
         assert_eq!(
             prepend_paths(&[]),
             std::env::var_os("PATH").unwrap_or_default()
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn fnm_node_dir_picks_highest_version_with_node_and_npm() {
-        let tmp = TempDir::new().unwrap();
-        let versions = tmp.path();
-        for v in ["v18.0.0", "v22.5.0"] {
-            let inst = versions.join(v).join("installation");
-            std::fs::create_dir_all(&inst).unwrap();
-            std::fs::write(inst.join("node.exe"), b"").unwrap();
-            std::fs::write(inst.join("npm.cmd"), b"@echo off\r\n").unwrap();
-        }
-        std::fs::create_dir_all(versions.join("v23.0.0").join("installation")).unwrap();
-        let dir = fnm_node_dir_in(versions).unwrap();
-        assert_eq!(dir, versions.join("v22.5.0").join("installation"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_node_probe_command_uses_powershell_not_cmd() {
-        let cmd = node_probe_command();
-        let prog = cmd.get_program().to_string_lossy().to_ascii_lowercase();
-        assert!(!prog.contains("cmd"), "unexpected cmd program: {prog}");
-        assert!(
-            prog.contains("pwsh") || prog.contains("powershell"),
-            "expected PowerShell binary, got {prog}"
-        );
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(args.first().map(String::as_str), Some("-Command"));
-        assert!(
-            args.get(1)
-                .is_some_and(|s| s.contains(NODE_PROBE_MARKER) && s.contains("process.execPath"))
         );
     }
 

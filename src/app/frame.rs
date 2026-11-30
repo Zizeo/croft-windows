@@ -231,6 +231,16 @@ pub(super) fn update_spinner_frame(elapsed_ms: u128) -> &'static str {
 }
 
 impl App {
+    /// What a side-bar or panel view draws with now: the theme and pointer
+    /// as they are this frame, and whether the view has the keyboard.
+    pub(super) fn view_cx(&self, focused: bool) -> crate::widgets::view_cx::ViewCx {
+        crate::widgets::view_cx::ViewCx {
+            theme: self.theme,
+            focused,
+            pointer: self.pointer_cell,
+        }
+    }
+
     /// Mirrors the predicate used in `App::render` to decide whether to call
     /// `frame.set_cursor_position`. Used by the post-draw overlay writer so
     /// it can re-Show the caret after the OSC-1337 image emit only when the
@@ -269,19 +279,19 @@ impl App {
         }
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::SourceControl
-            && self.source_control.cursor_screen_pos().is_some()
+            && self.source_control.cursor_screen_pos(true).is_some()
         {
             return true;
         }
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::Search
-            && self.search.cursor_screen_pos().is_some()
+            && self.search.cursor_screen_pos(true).is_some()
         {
             return true;
         }
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::Extensions
-            && self.extensions.cursor_screen_pos().is_some()
+            && self.extensions.cursor_screen_pos(true).is_some()
         {
             return true;
         }
@@ -434,6 +444,7 @@ impl App {
     }
 
     pub(super) fn render(&mut self, frame: &mut ratatui::Frame) {
+        let _turn = crate::proc::UiTurn::enter();
         // Set again by the welcome panel when it paints the button.
         self.welcome_tour_button = Rect::default();
         self.picture_cover.start_frame();
@@ -703,29 +714,15 @@ impl App {
                 );
             }
             let usable_area = area;
-            // Feed the render-time pointer cell to every side panel so the row
-            // under the cursor (and the remote header pills) can light up,
-            // mirroring the editor tab strip and terminal pane buttons.
-            let panel_pointer = self.pointer_cell;
-            self.tree.hover_pointer = panel_pointer;
-            self.search.hover_pointer = panel_pointer;
-            self.source_control.hover_pointer = panel_pointer;
-            self.run_debug.hover_pointer = panel_pointer;
-            self.remote.hover_pointer = panel_pointer;
-            self.outline.hover_pointer = panel_pointer;
-            self.open_editors.hover_pointer = panel_pointer;
-            self.timeline.hover_pointer = panel_pointer;
-            self.agent_lane_panel.hover_pointer = panel_pointer;
-            self.dependencies.hover_pointer = panel_pointer;
-            self.extensions.hover_pointer = panel_pointer;
-            self.testing.hover_pointer = panel_pointer;
-            self.commit_graph.hover_pointer = panel_pointer;
+            // The view drawn below is the side bar's current one, so it has
+            // the keyboard exactly when the side bar does.
+            let side_cx = self.view_cx(self.focus == Pane::Tree);
             // Explorer stacks its toggled sub-views (Open Editors / Folders /
             // Outline / Timeline / Dependencies) inside the usable strip.
             // Every other sidebar view fills it with its single activity widget.
             match self.sidebar_view {
                 SidebarView::Explorer => self.render_explorer_sections(frame, usable_area),
-                SidebarView::Search => frame.render_widget(&mut self.search, usable_area),
+                SidebarView::Search => self.search.draw(&side_cx, usable_area, frame.buffer_mut()),
                 SidebarView::SourceControl => {
                     scm_drawn = true;
                     // The COMMITS graph section docks under the change list,
@@ -743,7 +740,8 @@ impl App {
                         ..usable_area
                     };
                     self.sync_nested_repos();
-                    frame.render_widget(&mut self.source_control, scm_area);
+                    self.source_control
+                        .draw(&side_cx, scm_area, frame.buffer_mut());
                     if graph_h > 0 {
                         let graph_area = Rect {
                             y: usable_area.y + usable_area.height - graph_h,
@@ -752,28 +750,34 @@ impl App {
                         };
                         self.commit_graph.has_keys = self.source_control.keys
                             == crate::widgets::source_control::KeyStop::Commits;
-                        frame.render_widget(&mut self.commit_graph, graph_area);
+                        self.commit_graph
+                            .draw(&side_cx, graph_area, frame.buffer_mut());
                     } else {
                         self.commit_graph.last_area = Rect::default();
                     }
                 }
-                SidebarView::Remote => frame.render_widget(&mut self.remote, usable_area),
+                SidebarView::Remote => self.remote.draw(&side_cx, usable_area, frame.buffer_mut()),
                 SidebarView::RunDebug => {
                     // Breakpoints change from many places (F9, the gutter,
                     // the condition and logpoint editors); syncing here keeps
                     // the list current without a refresh at each of them.
                     self.sync_breakpoint_list();
-                    frame.render_widget(&mut self.run_debug, usable_area)
+                    self.run_debug
+                        .draw(&side_cx, usable_area, frame.buffer_mut())
                 }
-                SidebarView::Extensions => frame.render_widget(&mut self.extensions, usable_area),
-                SidebarView::Testing => frame.render_widget(&mut self.testing, usable_area),
+                SidebarView::Extensions => {
+                    self.extensions
+                        .draw(&side_cx, usable_area, frame.buffer_mut())
+                }
+                SidebarView::Testing => {
+                    self.testing.draw(&side_cx, usable_area, frame.buffer_mut())
+                }
                 SidebarView::CodeQL => {
-                    self.codeql.focused = self.focus == Pane::Tree;
                     let running = self.codeql_run.as_ref().map(|(_, since)| {
                         (self.codeql_run_name.clone(), since.elapsed().as_secs())
                     });
                     self.codeql.set_running(running);
-                    frame.render_widget(&mut self.codeql, usable_area)
+                    self.codeql.draw(&side_cx, usable_area, frame.buffer_mut())
                 }
             }
         }
@@ -1208,14 +1212,10 @@ impl App {
                 area
             };
             self.paint_panel_tabs(frame, strip);
-            // The render-time pointer cell, fed to the panel's views as it is
-            // to the side bar's above, so the row under the mouse lights up on
-            // every move and goes dark when the pointer leaves (#2068).
-            let panel_pointer = self.pointer_cell;
-            self.problems.hover_pointer = panel_pointer;
-            self.output.hover_pointer = panel_pointer;
-            self.ports.hover_pointer = panel_pointer;
-            self.captures.hover_pointer = panel_pointer;
+            // The panel's views draw with this frame's pointer, so the row
+            // under the mouse lights up on every move and goes dark when the
+            // pointer leaves (#2068), and with the panel's focus.
+            let panel_cx = self.view_cx(self.focus == Pane::Terminal);
             match self.bottom_panel_tab {
                 BottomPanelTab::Terminal => {
                     let n = self.terminals.len().max(1);
@@ -1320,7 +1320,7 @@ impl App {
                     // down onto the pane, whose top edge stays a clean rule.
                     // Only when both fit between the last tab and the chevron;
                     // otherwise they keep the pane's top row.
-                    let header_slot = (crate::widgets::surface::tones(self.theme).is_some()
+                    let header_slot = (crate::theme::tones(self.theme).is_some()
                         && self.terminals.len() == 1
                         && !self.terminals[0].collapsed
                         && strip.height == 1
@@ -1463,7 +1463,7 @@ impl App {
                                         .fg(Color::Black)
                                         .bg(Color::Rgb(r, g, b))
                                         .add_modifier(Modifier::BOLD)
-                                } else if let Some(t) = crate::widgets::surface::tones(self.theme) {
+                                } else if let Some(t) = crate::theme::tones(self.theme) {
                                     // Croft Loch names the pane with the
                                     // keyboard in the strong ink, the rest
                                     // muted, so the labels say where focus is.
@@ -1516,7 +1516,7 @@ impl App {
                         t.last_area = Rect::default();
                         t.redacted_on_screen = 0;
                     }
-                    frame.render_widget(&mut self.problems, content);
+                    self.problems.draw(&panel_cx, content, frame.buffer_mut());
                     self.paint_panel_view_top(frame, content);
                 }
                 BottomPanelTab::Output => {
@@ -1533,7 +1533,10 @@ impl App {
                         t.last_area = Rect::default();
                         t.redacted_on_screen = 0;
                     }
-                    frame.render_widget(&mut self.output, content);
+                    // Drawn from the channel as it is now (#2861): the tab may
+                    // have been shown since the tick last brought it up to date.
+                    self.output.sync();
+                    self.output.draw(&panel_cx, content, frame.buffer_mut());
                     self.paint_panel_view_top(frame, content);
                 }
                 BottomPanelTab::Ports => {
@@ -1550,7 +1553,7 @@ impl App {
                         t.last_area = Rect::default();
                         t.redacted_on_screen = 0;
                     }
-                    frame.render_widget(&mut self.ports, content);
+                    self.ports.draw(&panel_cx, content, frame.buffer_mut());
                     self.paint_panel_view_top(frame, content);
                 }
                 BottomPanelTab::Captures => {
@@ -1566,7 +1569,7 @@ impl App {
                         t.last_area = Rect::default();
                         t.redacted_on_screen = 0;
                     }
-                    frame.render_widget(&mut self.captures, content);
+                    self.captures.draw(&panel_cx, content, frame.buffer_mut());
                     self.paint_panel_view_top(frame, content);
                 }
             }
@@ -2517,7 +2520,7 @@ impl App {
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::SourceControl
             && pane_caret
-            && let Some((cx, cy)) = self.source_control.cursor_screen_pos()
+            && let Some((cx, cy)) = self.source_control.cursor_screen_pos(true)
         {
             frame.set_cursor_position((cx, cy));
         }
@@ -2529,14 +2532,14 @@ impl App {
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::Search
             && pane_caret
-            && let Some((cx, cy)) = self.search.cursor_screen_pos()
+            && let Some((cx, cy)) = self.search.cursor_screen_pos(true)
         {
             frame.set_cursor_position((cx, cy));
         }
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::Extensions
             && pane_caret
-            && let Some((cx, cy)) = self.extensions.cursor_screen_pos()
+            && let Some((cx, cy)) = self.extensions.cursor_screen_pos(true)
         {
             frame.set_cursor_position((cx, cy));
         }

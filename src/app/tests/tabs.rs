@@ -149,6 +149,42 @@ fn off_the_strip_tab_commands_still_act_on_the_active_tab() {
     assert_eq!(tab_names(&app), ["a.py"], "from the keyboard too");
 }
 
+/// #2747: a tab-strip binding for Move or Copy into New Window acts on the
+/// clicked tab, as every other tab command does. Over SSH neither can open a
+/// window, so the refusal tells which tab each took: the clicked untitled
+/// tab has no file to hand over, while the active a.py would be refused for
+/// SSH.
+#[test]
+fn a_tab_strip_binding_opens_the_clicked_tab_in_a_new_window() {
+    use crossterm::event::MouseButton;
+    for command in ["move_editor_to_new_window", "copy_editor_to_new_window"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.new_untitled_file();
+        let f = tmp.path().join("a.py");
+        std::fs::write(&f, "a\n").unwrap();
+        app.editor.open_pinned(&f).unwrap();
+        app.is_remote = true;
+        app.keymap = crate::keymap::Keymap::from_json(&format!(
+            r#"[{{"key": "middle_click", "command": "{command}", "when": "tab_strip"}}]"#
+        ));
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|frame| app.render(frame)).unwrap();
+        let untitled = (0..app.editor.tab_count())
+            .find(|&i| app.editor.tab_path(i).is_none())
+            .unwrap();
+        assert_ne!(untitled, app.editor.active_index(), "a background tab");
+        let cell = tab_cell(&app, untitled);
+        press(&mut app, MouseButton::Middle, cell);
+        assert!(
+            app.status.contains("save the file first"),
+            "{command} took the clicked tab: {}",
+            app.status
+        );
+    }
+}
+
 /// #1635 negative: moving focus to another editor group showing another
 /// file is not a file switch. A history entry holds no group, so Go Back
 /// would reopen the left group's file in the focused one.
@@ -2526,8 +2562,11 @@ fn status_bar_go_to_line_drops_the_selection_it_leaves_behind() {
 }
 
 /// A wheel burst over a PDF in a background split steps one page, as it does
-/// in the focused group: every step is a synchronous rasterise, and without
-/// the cooldown a flick froze the UI for one render per queued event.
+/// in the focused group: without the cooldown a flick raced through a page
+/// per queued event. A flick's ticks arrive before the first page is drawn
+/// (drawing is a background job, #2824), so the burst is sent back to back:
+/// waiting for the drawing between its ticks would let the cooldown run out
+/// on a slow machine and turn the second tick into a fresh step (#2892).
 #[test]
 fn a_wheel_burst_over_a_background_split_pdf_steps_one_page() {
     if !require_pdf_backend() {
@@ -2551,7 +2590,8 @@ fn a_wheel_burst_over_a_background_split_pdf_steps_one_page() {
         .next()
         .unwrap()
         .last_full_area = area;
-    let page = |app: &App| {
+    let page = |app: &mut App| {
+        settle_pdf(app);
         app.editor_layout
             .inactive_groups()
             .next()
@@ -2562,15 +2602,17 @@ fn a_wheel_burst_over_a_background_split_pdf_steps_one_page() {
             .expect("the background group shows the PDF")
             .current_page
     };
-    assert_eq!(page(&app), 1);
+    assert_eq!(page(&mut app), 1);
     // The mouse handlers pass three text lines per wheel tick.
     assert!(app.scroll_inactive_group_at(10, 10, 3));
-    assert_eq!(page(&app), 2, "one tick steps one page, not three");
-    assert!(app.scroll_inactive_group_at(10, 10, 3));
-    assert_eq!(page(&app), 2, "a same-direction burst steps one page");
-    // A reversal is deliberate and always passes.
+    assert_eq!(page(&mut app), 2, "one tick steps one page, not three");
+    // A reversal is deliberate and always passes, however soon it comes.
     assert!(app.scroll_inactive_group_at(10, 10, -3));
-    assert_eq!(page(&app), 1);
+    assert_eq!(page(&mut app), 1, "a reversal turns back a page");
+    // A flick: two same-direction ticks before the first page is drawn.
+    assert!(app.scroll_inactive_group_at(10, 10, 3));
+    assert!(app.scroll_inactive_group_at(10, 10, 3));
+    assert_eq!(page(&mut app), 2, "a same-direction burst steps one page");
 }
 
 /// With a submenu open, the wheel over the parent panel drives the parent:
@@ -2840,4 +2882,138 @@ fn windows_new_window_null_stdio_skips_fallback_console() {
     assert!(!windows_new_window_uses_null_stdio(
         &WindowsHostTerminal::Fallback
     ));
+}
+
+/// `a.rs`, `b.rs`, `c.rs` open, split right so both groups show `c.rs`, and
+/// the keys back on the left group with all three tabs (#2745).
+fn twin_groups(root: &std::path::Path) -> App {
+    let names = ["a.rs", "b.rs", "c.rs"];
+    for name in names {
+        std::fs::write(root.join(name), "fn main() {}\n").unwrap();
+    }
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    for name in names {
+        app.editor.open_pinned(&root.join(name)).unwrap();
+    }
+    app.focus_pane(Pane::Editor);
+    app.split_editor();
+    app.focus_editor_group(true);
+    app
+}
+
+/// The focused group's tabs, then the other group's.
+fn two_groups(app: &App) -> (Vec<String>, Vec<String>) {
+    let other = app
+        .editor_layout
+        .inactive_groups()
+        .next()
+        .map(|g| g.tab_display_labels())
+        .unwrap_or_default();
+    (app.editor.tab_display_labels(), other)
+}
+
+/// #2745: a tab moved into a group that already shows its file lands on
+/// that group's tab, as in VS Code, rather than opening the file there a
+/// second time. Both the tab menu's Move Right and View: Move Editor into
+/// Next Group.
+#[test]
+fn a_tab_moved_into_a_group_that_shows_its_file_lands_on_that_tab() {
+    use crate::widgets::command_palette::Command;
+    for by_menu in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = twin_groups(tmp.path());
+        if by_menu {
+            app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
+        } else {
+            app.run_command(Command::MoveEditorToNextGroup);
+        }
+        assert_eq!(
+            two_groups(&app),
+            (
+                vec!["c.rs".to_string()],
+                vec!["a.rs".to_string(), "b.rs".to_string()]
+            ),
+            "by the menu: {by_menu}"
+        );
+        assert_eq!(
+            app.editor.path.as_deref(),
+            Some(tmp.path().join("c.rs").as_path())
+        );
+    }
+}
+
+/// #2745: the moved copy's unsaved edits are not lost: they take the place
+/// of the group's clean copy.
+#[test]
+fn unsaved_edits_moved_onto_a_clean_copy_take_its_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = twin_groups(tmp.path());
+    type_keys(&mut app, "z");
+    app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
+    let (here, _) = two_groups(&app);
+    assert_eq!(here, ["● c.rs"], "one tab, its unsaved dot showing");
+    assert!(app.editor.dirty, "the edits came along");
+    assert_eq!(app.editor.lines[0], "zfn main() {}");
+}
+
+/// #2745: a clean copy moved onto a copy with unsaved edits leaves those
+/// edits in place.
+#[test]
+fn a_clean_tab_moved_onto_unsaved_edits_keeps_the_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = twin_groups(tmp.path());
+    app.focus_editor_group(false);
+    type_keys(&mut app, "y");
+    app.focus_editor_group(true);
+    app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
+    let (here, _) = two_groups(&app);
+    assert_eq!(here, ["● c.rs"], "one tab, its unsaved dot showing");
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines[0], "yfn main() {}");
+}
+
+/// #2745: unsaved work the text does not show still counts. A changed
+/// line ending leaves the lines as they were, but the moved copy holds it,
+/// so it takes the clean copy's place rather than being dropped.
+#[test]
+fn a_moved_copys_unsaved_line_ending_is_not_dropped() {
+    use crate::widgets::editor::LineEnding;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = twin_groups(tmp.path());
+    app.dispatch_menu_action(
+        MenuAction::SetLineEnding(LineEnding::Crlf),
+        tmp.path().to_path_buf(),
+    );
+    assert!(app.editor.dirty, "setup: the change is unsaved");
+    app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
+    let (here, _) = two_groups(&app);
+    assert_eq!(here, ["● c.rs"], "one tab, its unsaved dot showing");
+    assert!(
+        app.editor.eol == LineEnding::Crlf,
+        "the new line ending came along"
+    );
+}
+
+/// #2745: when both copies hold unsaved edits, one tab cannot
+/// keep them both: the move is refused, says why, and moves nothing.
+#[test]
+fn different_unsaved_edits_in_both_copies_refuse_the_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = twin_groups(tmp.path());
+    type_keys(&mut app, "z");
+    app.focus_editor_group(false);
+    type_keys(&mut app, "y");
+    app.focus_editor_group(true);
+    let before = two_groups(&app);
+    app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
+    assert_eq!(two_groups(&app), before, "nothing moved");
+    assert_eq!(app.editor.lines[0], "zfn main() {}");
+    assert!(
+        app.status
+            .contains("c.rs has other unsaved changes in that group"),
+        "{}",
+        app.status
+    );
 }
