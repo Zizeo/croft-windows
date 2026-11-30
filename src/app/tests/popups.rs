@@ -514,7 +514,9 @@ fn a_terminal_picture_waits_for_the_find_bar_drawn_over_it() {
 /// review): the bake had nothing to draw and kept the old one.
 #[test]
 fn a_pdf_opened_over_a_picture_never_shows_the_old_picture() {
-    require_pdf_backend();
+    if !require_pdf_backend() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let mut app = picture_app(tmp.path());
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 45)).unwrap();

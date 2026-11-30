@@ -2225,7 +2225,9 @@ fn arrow_keys_page_through_an_open_pdf() {
 /// renders moves on from the page asked for.
 #[test]
 fn a_pdf_page_turn_does_not_wait_for_the_render() {
-    require_pdf_backend();
+    if !require_pdf_backend() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("doc.pdf");
     write_three_page_pdf(&path);
@@ -2262,7 +2264,9 @@ fn a_pdf_page_turn_does_not_wait_for_the_render() {
 /// repeat piling up.
 #[test]
 fn holding_a_pdf_page_key_renders_one_page_at_a_time() {
-    require_pdf_backend();
+    if !require_pdf_backend() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("doc.pdf");
     write_three_page_pdf(&path);
@@ -2291,7 +2295,9 @@ fn holding_a_pdf_page_key_renders_one_page_at_a_time() {
 /// wish and wins (#2824 review).
 #[test]
 fn home_after_an_early_end_stays_on_the_first_pdf_page() {
-    require_pdf_backend();
+    if !require_pdf_backend() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("doc.pdf");
     write_three_page_pdf(&path);
@@ -2309,7 +2315,9 @@ fn home_after_an_early_end_stays_on_the_first_pdf_page() {
 /// up saying page 1 is rendering, and the page shows when it lands.
 #[test]
 fn opening_a_pdf_does_not_wait_for_its_first_page() {
-    require_pdf_backend();
+    if !require_pdf_backend() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     write_three_page_pdf(&tmp.path().join("doc.pdf"));
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -2334,7 +2342,9 @@ fn opening_a_pdf_does_not_wait_for_its_first_page() {
 /// review). The open had said "Opened …" long before.
 #[test]
 fn a_pdf_whose_first_page_fails_says_why_once_it_lands() {
-    require_pdf_backend();
+    if !require_pdf_backend() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("half.pdf"), b"%PDF-1.4\nnot really a pdf\n").unwrap();
     std::fs::write(tmp.path().join("broken"), b"%PDF-1.4\nnot really a pdf\n").unwrap();
@@ -2360,7 +2370,9 @@ fn a_pdf_whose_first_page_fails_says_why_once_it_lands() {
 /// and the status says so once it lands (#2827).
 #[test]
 fn a_pdf_rebuilt_on_disk_reloads_without_waiting_and_says_so() {
-    require_pdf_backend();
+    if !require_pdf_backend() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("doc.pdf");
     write_three_page_pdf(&path);
@@ -2408,7 +2420,9 @@ fn bump_mtime(path: &std::path::Path, secs: u64) {
 /// cannot happen to read the newer file itself.
 #[test]
 fn a_pdf_written_again_while_its_rebuild_renders_shows_the_newer_file() {
-    require_pdf_backend();
+    if !require_pdf_backend() {
+        return;
+    }
     let one_page = concat!(
         "%PDF-1.4\n",
         "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n",
@@ -2448,7 +2462,9 @@ fn a_pdf_written_again_while_its_rebuild_renders_shows_the_newer_file() {
 /// noticed.
 #[test]
 fn a_file_written_while_a_pdf_rebuild_renders_still_reloads() {
-    require_pdf_backend();
+    if !require_pdf_backend() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let notes = tmp.path().join("notes.txt");
     std::fs::write(&notes, "old\n").unwrap();
@@ -2482,7 +2498,9 @@ fn a_file_written_while_a_pdf_rebuild_renders_still_reloads() {
 /// the last page once it is: the count is read on a job (#2824).
 #[test]
 fn end_before_the_pdf_page_count_is_in_goes_to_the_last_page() {
-    require_pdf_backend();
+    if !require_pdf_backend() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("doc.pdf");
     write_three_page_pdf(&path);

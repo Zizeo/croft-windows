@@ -415,14 +415,13 @@ fn run_spec_walks_up_from_file_dir_to_find_venv_in_an_ancestor() {
     let project = tmp.path().join("project");
     let nested = project.join("src").join("pkg");
     std::fs::create_dir_all(&nested).unwrap();
-    make_venv(&project, ".venv");
+    let venv_python = make_venv(&project, ".venv");
     let f = nested.join("main.py");
     std::fs::write(&f, b"").unwrap();
     let spec = App::run_spec_for(&f, tmp.path()).unwrap();
-    assert!(
-        spec.program
-            .replace('\\', "/")
-            .ends_with(".venv/bin/python"),
+    assert_eq!(
+        spec.program,
+        venv_python.to_string_lossy().as_ref(),
         "expected venv python program, got: {}",
         spec.program
     );
@@ -432,12 +431,13 @@ fn run_spec_walks_up_from_file_dir_to_find_venv_in_an_ancestor() {
 #[test]
 fn run_spec_also_picks_a_plain_venv_directory() {
     let tmp = tempfile::tempdir().unwrap();
-    make_venv(tmp.path(), "venv");
+    let venv_python = make_venv(tmp.path(), "venv");
     let f = tmp.path().join("main.py");
     std::fs::write(&f, b"").unwrap();
     let spec = App::run_spec_for(&f, tmp.path()).unwrap();
-    assert!(
-        spec.program.replace('\\', "/").ends_with("venv/bin/python"),
+    assert_eq!(
+        spec.program,
+        venv_python.to_string_lossy().as_ref(),
         "expected plain-venv python program, got: {}",
         spec.program
     );

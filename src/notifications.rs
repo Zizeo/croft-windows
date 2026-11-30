@@ -997,6 +997,7 @@ mod tests {
     /// #2756: a sink that writes more than a pipe holds to its error output
     /// and exits is reported as having exited, with what it wrote last, not
     /// killed at the bound as if it were slow.
+    #[cfg(unix)]
     #[test]
     fn a_command_sink_with_much_error_output_is_not_killed_as_slow() {
         let cmd = sh_sink("head -c 200000 /dev/zero | tr '\\0' x >&2; echo last >&2; exit 3");
@@ -1008,6 +1009,7 @@ mod tests {
 
     /// A stand-in command sink: `script` run by `/bin/sh`, its streams left
     /// for `run_bounded` to state, as the real sink's are.
+    #[cfg(unix)]
     fn sh_sink(script: &str) -> std::process::Command {
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.args(["-c", script]);
@@ -1016,6 +1018,7 @@ mod tests {
 
     /// #2756: a sink that floods its error output and fails is reported with
     /// the end of it, where it says why, and croft holds no more than that.
+    #[cfg(unix)]
     #[test]
     fn a_failing_sink_keeps_only_the_end_of_a_flood_of_error_output() {
         let cmd = sh_sink("head -c 4000000 /dev/zero | tr '\\0' x >&2; echo why >&2; exit 3");
@@ -1033,6 +1036,7 @@ mod tests {
     /// #2756: a sink that writes its errors fast is read as fast as it
     /// writes. Read a pipeful a tick, 8 MB would take 6 s on Linux's 64 KiB
     /// pipe and be killed at the 3 s bound.
+    #[cfg(unix)]
     #[test]
     fn a_failing_sink_that_writes_errors_fast_is_read_as_fast_as_it_writes() {
         let cmd = sh_sink("head -c 8000000 /dev/zero | tr '\\0' x >&2; echo done >&2; exit 3");
@@ -1066,6 +1070,7 @@ mod tests {
 
     /// #2756: a sink that never stops writing errors is still killed at the
     /// bound: croft's read of the pipe stops each time, so its clock runs.
+    #[cfg(unix)]
     #[test]
     fn a_sink_that_never_stops_writing_errors_is_killed_at_the_bound() {
         let cmd = sh_sink("exec yes x >&2");

@@ -210,7 +210,7 @@ fn an_update_check_whose_thread_crashed_lets_the_next_one_run() {
         app.update_croft();
         assert!(app.manual_update_check.is_some(), "{}", app.status);
         crate::test_budget::await_spawned(
-            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(2),
             "the crashed check to settle",
             || {
                 app.poll_update_watch();

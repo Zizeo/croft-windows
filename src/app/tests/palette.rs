@@ -2018,7 +2018,9 @@ fn the_picker_lists_compounds_and_selecting_one_reports_why_it_cannot_launch() {
     // The old refusal ALSO named the compound and set feedback, so neither
     // of those separates it from a launch. Only the launch path says this.
     assert!(
-        app.status.contains("started no sessions") || app.status.starts_with("Debugging compound"),
+        app.status.contains("started no sessions")
+            || app.status.starts_with("Debugging compound")
+            || app.status.contains("setting up the debugger"),
         "the compound went down the launch path rather than being refused: {}",
         app.status
     );

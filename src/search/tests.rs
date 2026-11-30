@@ -187,7 +187,7 @@ fn hit_paths(root: &Path, query: &str) -> Vec<String> {
                 .strip_prefix(root)
                 .unwrap()
                 .to_string_lossy()
-                .into_owned()
+                .replace('\\', "/")
         })
         .collect();
     paths.sort();
@@ -1409,6 +1409,7 @@ fn captures_keep_the_context_around_the_match() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn replace_in_file_keeps_hard_links_linked() {
     let dir = tempfile::tempdir().unwrap();

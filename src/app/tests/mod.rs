@@ -1842,6 +1842,7 @@ fn settle_pdf(app: &mut App) {
     }
 }
 
+#[must_use]
 fn require_pdf_backend() -> bool {
     if crate::pdf::detect_backend().is_some() {
         return true;

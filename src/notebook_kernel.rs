@@ -160,8 +160,11 @@ pub fn python_candidates(workspace: &Path, virtual_env: Option<&Path>) -> Vec<Pa
     let mut out: Vec<PathBuf> = crate::python_env::VENV_NAMES
         .iter()
         .filter_map(|d| crate::platform::env::venv_python_in(&workspace.join(d)))
+        .filter(|p| crate::proc::find::runnable(p))
         .collect();
-    if let Some(p) = virtual_env.and_then(crate::platform::env::venv_python_in)
+    if let Some(p) = virtual_env
+        .and_then(crate::platform::env::venv_python_in)
+        .filter(|p| crate::proc::find::runnable(p))
         && !out.contains(&p)
     {
         out.push(p);
