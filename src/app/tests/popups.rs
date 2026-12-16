@@ -85,6 +85,15 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<crate::platform::ipc::Loca
                 capture_timeout: None,
             });
         }
+        Popup::RerunCommandConfirm => {
+            app.pending_rerun_command = Some(PendingRerunCommand {
+                pane_uid: app.terminals[0].uid(),
+                pane_name: String::from("zsh"),
+                cmd: String::from("ls"),
+                authenticated: true,
+                destructive: false,
+            });
+        }
         Popup::UnsavedConfirm => app.pending_unsaved = Some(UnsavedExit::Quit),
         Popup::LossySaveConfirm => {
             app.pending_lossy_save = Some(LossySave {
@@ -179,6 +188,7 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<crate::platform::ipc::Loca
             return Some(hook);
         }
         Popup::TerminalWarning => app.pending_terminal_warning = true,
+        Popup::MessageCard => app.show_error_card("Error", "it broke"),
     }
     None
 }
@@ -197,6 +207,7 @@ pub(super) fn close(app: &mut App, p: Popup) {
         Popup::BroadcastConfirm => app.pending_broadcast_enable = false,
         Popup::TerminalPasteConfirm => app.pending_terminal_paste = None,
         Popup::RunBlockConfirm => app.pending_run_block = None,
+        Popup::RerunCommandConfirm => app.pending_rerun_command = None,
         Popup::UnsavedConfirm => app.pending_unsaved = None,
         Popup::LossySaveConfirm => app.pending_lossy_save = None,
         Popup::FileFinder => app.file_finder = None,
@@ -217,6 +228,7 @@ pub(super) fn close(app: &mut App, p: Popup) {
             app.approvals.clear();
         }
         Popup::TerminalWarning => app.pending_terminal_warning = false,
+        Popup::MessageCard => app.message_card = None,
     }
 }
 
@@ -387,6 +399,7 @@ fn painter(p: Popup) -> &'static str {
         Popup::BroadcastConfirm => "render_broadcast_confirm",
         Popup::TerminalPasteConfirm => "render_terminal_paste_confirm",
         Popup::RunBlockConfirm => "render_run_block_confirm",
+        Popup::RerunCommandConfirm => "render_rerun_command_confirm",
         Popup::UnsavedConfirm => "render_unsaved_confirm",
         Popup::LossySaveConfirm => "render_lossy_save_confirm",
         Popup::FileFinder => "render_file_finder",
@@ -404,6 +417,7 @@ fn painter(p: Popup) -> &'static str {
         Popup::ConnectDialog => "render_connect_dialog",
         Popup::Approval => "render_approval_popup",
         Popup::TerminalWarning => "render_terminal_warning",
+        Popup::MessageCard => "render_message_card",
     }
 }
 
@@ -632,7 +646,7 @@ fn only_a_picture_whose_cells_changed_counts_as_covered() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
-    app.minimap_img_rect = Rect::new(30, 0, 4, 10);
+    app.minimap.img_rect = Rect::new(30, 0, 4, 10);
     app.source_control.last_hero_area = Rect::new(2, 2, 10, 4);
     app.note_pictures_before_popups(&buf);
     buf[(31, 3)].set_symbol("x");
@@ -1180,7 +1194,7 @@ fn closing_a_popup_with_esc_is_not_half_of_zen_esc_esc() {
         app.editor.open(&file).unwrap();
         app.focus_pane(Pane::Editor);
         app.toggle_zen_mode();
-        assert!(app.zen_mode, "setup: Zen Mode is on");
+        assert!(app.zen_mode(), "setup: Zen Mode is on");
         let _hook = open(&mut app, p);
         app.focus = Pane::Editor;
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
@@ -1191,7 +1205,7 @@ fn closing_a_popup_with_esc_is_not_half_of_zen_esc_esc() {
         }
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
-        if !app.zen_mode {
+        if !app.zen_mode() {
             left.push(format!("{p:?}"));
         }
     }
@@ -1304,12 +1318,12 @@ fn the_scrubber_never_seeks_under_a_popup() {
         app.editor.open(&repo.path().join("a.txt")).unwrap();
         app.scrub_history();
         draw(&mut app, 120, 30);
-        let track = app.scrub_slider;
+        let track = app.scrub.slider;
         assert!(track.width > 10, "setup: the slider lays out");
-        let before = app.scrub_view.as_ref().map(|v| v.lines.clone());
+        let before = app.scrub.view.as_ref().map(|v| v.lines.clone());
         let _hook = open(&mut app, p);
         left_click(&mut app, track.x, track.y);
-        if app.scrub_view.as_ref().map(|v| v.lines.clone()) != before {
+        if app.scrub.view.as_ref().map(|v| v.lines.clone()) != before {
             sought.push(format!("{p:?}"));
         }
     }
@@ -1318,4 +1332,269 @@ fn the_scrubber_never_seeks_under_a_popup() {
         "a click on the slider moved the scrubber under these pop-ups: {}",
         sought.join(", ")
     );
+}
+
+#[test]
+fn the_message_card_keeps_the_whole_text_and_closes_on_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    let text = "x".repeat(300);
+    app.show_error_card("Boom", &text);
+    assert_eq!(app.message_card.as_ref().unwrap().text, text);
+    // Typing goes nowhere; scroll keys keep it open; Escape closes it.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.message_card.is_some());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.message_card.is_none());
+}
+
+#[test]
+fn keys_that_go_to_the_message_card_are_not_recorded_in_a_macro() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.focus = Pane::Editor;
+    app.start_macro_recording(None);
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
+        .unwrap();
+    app.show_error_card("Boom", &"x".repeat(300));
+    for c in ['j', 'j', 'c', 'q'] {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert!(app.message_card.is_none(), "q closed the card");
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    let rec = app.macro_recording.as_ref().expect("still recording");
+    let codes: Vec<_> = rec.recorded.key_events().iter().map(|k| k.code).collect();
+    assert_eq!(codes, vec![KeyCode::Char('a'), KeyCode::Char('b')]);
+}
+
+#[test]
+fn message_card_owns_keys_over_armed_shortcut_capture() {
+    use crate::widgets::command_palette::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.keybindings_file = dir.path().join("keybindings.json");
+    let chord = key(
+        KeyCode::Char('k'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+    app.shortcut_capture = Some(ShortcutCapture::Confirming {
+        cmd: Command::TransformUpper,
+        chord,
+        owners: vec![Command::ToggleLineComment],
+    });
+    app.show_error_card("Error", "something failed");
+
+    // Enter must close the card, not confirm the armed shortcut reassignment.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.message_card.is_none(), "Enter closes the message card");
+    assert!(
+        matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { .. })
+        ),
+        "the shortcut conflict prompt stays armed while the card owns keys"
+    );
+    assert!(
+        !app.keybindings_file.exists(),
+        "closing the card must not write keybindings.json"
+    );
+
+    // Negative check: once the card is closed, a later Enter reaches the prompt.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.shortcut_capture.is_none());
+    assert!(app.keybindings_file.exists());
+
+    // Recording mode is also protected while a message card is open.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut app2 = App::new(dir2.path().to_path_buf()).unwrap();
+    app2.keybindings_file = dir2.path().join("keybindings.json");
+    app2.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd: Command::TransformUpper,
+        since: std::time::Instant::now(),
+    });
+    app2.show_error_card("Error", "something failed");
+    app2.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app2.message_card.is_some());
+    assert!(matches!(
+        app2.shortcut_capture,
+        Some(ShortcutCapture::Recording { .. })
+    ));
+    app2.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app2.message_card.is_none());
+    assert!(matches!(
+        app2.shortcut_capture,
+        Some(ShortcutCapture::Recording { .. })
+    ));
+    assert!(!app2.keybindings_file.exists());
+}
+
+/// #2419: on Kitty-graphics terminals (e.g. Ghostty), inline images live on a
+/// layer above text cells, so holding back the next emit is not enough — the
+/// already-emitted Welcome logo must be evicted via `consume_popup_image_clear`
+/// when the Settings editor opens, stay suppressed while it is open, and re-arm
+/// when it closes.
+#[test]
+fn opening_and_closing_settings_editor_evicts_welcome_logo_on_kitty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((8, 16));
+    app.overlays.welcome.set_layout(WelcomeLayout {
+        cell_x: 40,
+        cell_y: 4,
+        cell_w: 20,
+        cell_h: 6,
+    });
+    app.overlays
+        .welcome
+        .set_image(String::from("kitty welcome logo"));
+    app.mark_welcome_image_emitted();
+    assert!(
+        !app.consume_popup_image_clear(),
+        "steady state fires nothing"
+    );
+
+    // Open Settings editor through its real opener while the Welcome screen is up.
+    app.open_settings_editor();
+    assert!(app.settings_editor.is_some());
+    assert!(
+        app.consume_popup_image_clear(),
+        "opening Settings must arm Kitty eviction so the Welcome logo does not stay on top"
+    );
+    assert!(
+        !app.consume_popup_image_clear(),
+        "clear is one-shot so subsequent frames while Settings is open do not flicker"
+    );
+    // Main loop marks overlays dirty after evicting; Welcome must stay held back.
+    app.overlays.welcome.mark_dirty();
+    assert!(
+        app.welcome_image_emit_payload().is_none(),
+        "Welcome logo must stay suppressed while Settings editor is open"
+    );
+
+    // Closing Settings via Esc arms one clear and allows the Welcome logo to return.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.settings_editor.is_none());
+    assert!(
+        app.consume_popup_image_clear(),
+        "closing Settings must arm clear/re-emit so the Welcome logo comes back"
+    );
+    assert!(!app.consume_popup_image_clear());
+    app.overlays.welcome.mark_dirty();
+    assert!(
+        app.welcome_image_emit_payload().is_some(),
+        "Welcome logo re-emits once Settings closes"
+    );
+}
+
+/// #2419: every modal in `Popup::ALL` (not only those that manually touch
+/// `popup_clear`) must evict an emitted Welcome logo on Kitty when opened,
+/// suppress re-emit while open, and re-arm on close.
+#[test]
+fn every_popup_evicts_and_restores_welcome_logo_on_kitty() {
+    for p in Popup::ALL {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+        app.cell_pixel = Some((8, 16));
+        app.overlays.welcome.set_layout(WelcomeLayout {
+            cell_x: 40,
+            cell_y: 4,
+            cell_w: 20,
+            cell_h: 6,
+        });
+        app.overlays
+            .welcome
+            .set_image(String::from("kitty welcome logo"));
+        app.mark_welcome_image_emitted();
+        assert!(!app.consume_popup_image_clear(), "{p:?}: idle before open");
+
+        let _hook = open(&mut app, p);
+        assert!(
+            app.consume_popup_image_clear(),
+            "{p:?} must trigger Kitty eviction on open"
+        );
+        assert!(
+            !app.consume_popup_image_clear(),
+            "{p:?} must not re-fire clear on the next check"
+        );
+        app.overlays.welcome.mark_dirty();
+        assert!(
+            app.welcome_image_emit_payload().is_none(),
+            "{p:?} must keep the Welcome logo suppressed while open"
+        );
+
+        close(&mut app, p);
+        assert!(
+            app.consume_popup_image_clear(),
+            "{p:?} must trigger clear on close so Welcome can re-emit"
+        );
+        assert!(!app.consume_popup_image_clear(), "{p:?}: one-shot on close");
+        app.overlays.welcome.mark_dirty();
+        assert!(
+            app.welcome_image_emit_payload().is_some(),
+            "{p:?} closing must allow the Welcome logo to re-emit"
+        );
+    }
+}
+
+/// #2419: a non-modal overlay (context menu, tour caption, toast) that paints
+/// over the Welcome logo on Kitty also triggers a one-shot clear when it covers
+/// and again when it uncovers, without firing on steady-state frames.
+#[test]
+fn non_modal_overlay_covering_welcome_logo_arms_clear_on_kitty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((8, 16));
+    app.overlays.welcome.set_layout(WelcomeLayout {
+        cell_x: 10,
+        cell_y: 4,
+        cell_w: 10,
+        cell_h: 4,
+    });
+    app.overlays
+        .welcome
+        .set_image(String::from("kitty welcome logo"));
+    app.mark_welcome_image_emitted();
+
+    let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
+    app.picture_cover.start_frame();
+    app.note_pictures_before_popups(&buf);
+    buf[(12, 5)].set_char('X');
+    app.note_pictures_after_popups(&buf);
+    assert!(
+        app.consume_popup_image_clear(),
+        "covering Welcome with a non-modal overlay must arm Kitty eviction"
+    );
+    assert!(
+        !app.consume_popup_image_clear(),
+        "staying covered must not re-fire eviction"
+    );
+    app.overlays.welcome.mark_dirty();
+    assert!(app.welcome_image_emit_payload().is_none());
+
+    // Overlay disappears on the next frame.
+    let clean = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
+    app.picture_cover.start_frame();
+    app.note_pictures_before_popups(&clean);
+    app.note_pictures_after_popups(&clean);
+    assert!(
+        app.consume_popup_image_clear(),
+        "uncovering Welcome must arm one clear so the logo re-emits"
+    );
+    assert!(!app.consume_popup_image_clear());
+    assert!(app.welcome_image_emit_payload().is_some());
 }

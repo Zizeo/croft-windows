@@ -141,7 +141,52 @@ fn snippet_expansion_places_caret_and_tab_advances_with_drift() {
         "xs",
         "$2 must track the drift from the longer $1"
     );
-    // The last stop ends the session.
+    // Implicit $0 keeps the session active so Tab after the last placeholder
+    // jumps past `:` to the end of the snippet instead of indenting mid-line (#1023).
+    assert!(e.snippet_active());
+    e.insert_str("orders");
+    assert_eq!(e.lines[0], "for idx in orders:");
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 18));
+    assert_eq!(e.selection_text(), "");
+    // Reaching the implicit final stop ends the session.
+    assert!(!e.snippet_active());
+}
+
+/// #1023: single-placeholder snippets without `$0` (such as LSP call
+/// completions `foo(${1:arg})`) and snippets with text following the cursor
+/// get an implicit `$0` at the end of the inserted snippet, while an explicit
+/// `$0` or a trailing bare `$1` is respected without adding a redundant stop.
+#[test]
+fn snippet_without_dollar_zero_tabs_to_end_of_inserted_text() {
+    // Single placeholder inside call parens, with trailing comment already on the line.
+    let mut e = editor_with("  # tail");
+    (e.cursor_row, e.cursor_col) = (0, 0);
+    e.expand_snippet("foo(${1:arg})", 0);
+    assert_eq!(e.lines[0], "foo(arg)  # tail");
+    assert_eq!(e.selection_text(), "arg");
+    assert!(e.snippet_active());
+    e.insert_str("value");
+    assert!(e.snippet_next());
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (0, 10),
+        "Tab lands right after `)`, before the pre-existing trailing comment"
+    );
+    assert!(!e.snippet_active());
+
+    // Explicit $0 still wins and does not add an extra stop after it.
+    let mut e = editor_with("");
+    e.expand_snippet("try:\n    $0\nexcept ${1:Err}:", 0);
+    assert_eq!(e.selection_text(), "Err");
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (1, 4));
+    assert!(!e.snippet_active());
+
+    // Trailing zero-length stop already at the end of the snippet needs no extra Tab.
+    let mut e = editor_with("");
+    e.expand_snippet("return $1", 0);
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 7));
     assert!(!e.snippet_active());
 }
 
@@ -5962,6 +6007,55 @@ fn a_preview_rebuilt_from_another_pane_refreshes_its_row_caches() {
     assert_eq!(md.run_rows.len(), 1, "the new block's play glyph has a row");
 }
 
+/// #1056: resizing a Markdown preview with a wide table refits the table to
+/// the new pane width so rows stay aligned inside their columns instead of
+/// soft-wrapping under column 0.
+#[test]
+fn markdown_preview_refits_wide_tables_on_resize() {
+    let md = "\
+| Requirement | Why |
+| --- | --- |
+| A fairly long first column cell that sets the column width | A second column with enough words to run past the right edge of the preview pane |
+";
+    let mut e = editor_with(md);
+    e.lang = Some(LangKind::Markdown);
+    assert!(e.toggle_markdown_preview());
+
+    // Render at width 85 (inner ~83, text_area ~80) then resize narrower to 60.
+    for pane_w in [85u16, 60u16] {
+        let _ = first_row_screen(&mut e, pane_w, 20);
+        let preview = e.markdown_preview.as_ref().unwrap();
+        let text_w = preview.last_area.width as usize;
+        assert_eq!(preview.built_width, Some(preview.last_area.width));
+        let table_rows: Vec<String> = preview
+            .rows
+            .iter()
+            .map(|r| r.concat())
+            .filter(|r| r.contains('\u{2502}') || r.contains('\u{253c}'))
+            .collect();
+        assert!(
+            table_rows.len() > 3,
+            "table wrapped at width {text_w}: {table_rows:#?}"
+        );
+        let seams: Vec<usize> = table_rows
+            .iter()
+            .map(|r| {
+                let at = r.find(['\u{2502}', '\u{253c}']).unwrap();
+                r[..at].chars().count()
+            })
+            .collect();
+        assert!(
+            seams.iter().all(|&c| c == seams[0]),
+            "every table seam must align at pane width {pane_w}: {table_rows:#?}"
+        );
+        let rule_count = table_rows.iter().filter(|r| r.contains('\u{253c}')).count();
+        assert_eq!(
+            rule_count, 1,
+            "header rule must not wrap into two: {table_rows:#?}"
+        );
+    }
+}
+
 /// Render into a fresh buffer and return the whole screen as one string.
 fn first_row_screen(e: &mut Editor, width: u16, height: u16) -> String {
     let area = Rect {
@@ -5980,6 +6074,89 @@ fn first_row_screen(e: &mut Editor, width: u16, height: u16) -> String {
         out.push('\n');
     }
     out
+}
+
+#[test]
+fn semantic_tokens_move_with_an_edit_instead_of_being_decoded_against_the_new_text() {
+    let mut e = editor_with("fn f() {\n    return 1;\n}\n");
+    let p = std::path::PathBuf::from("/tmp/sem_edit.rs");
+    e.path = Some(p.clone());
+    let legend = std::sync::Arc::new(vec!["keyword".to_string()]);
+    // `return` on line 1, columns 4..10.
+    e.apply_semantic_tokens(p, vec![1, 4, 6, 0, 0], legend, true);
+    assert_eq!(e.semantic_overlay_for_test()[1].len(), 1);
+    // Comment the line out: "    // return 1;". The old batch, decoded
+    // over the new text, would tint "// ret" at 4..10.
+    e.lines[1] = String::from("    // return 1;");
+    e.recompute_highlights();
+    for span in &e.semantic_overlay_for_test()[1] {
+        let text = &e.lines[1][span.start as usize..span.end as usize];
+        assert_eq!(text, "return", "the token follows its word, got {text:?}");
+    }
+    // Any edit leaves the other lines' tokens alone.
+    e.lines[0] = String::from("fn  f() {");
+    e.recompute_highlights();
+    assert_eq!(e.semantic_overlay_for_test().len(), e.lines.len());
+}
+
+fn editor_with_a_batch(defer_carry: bool) -> Editor {
+    let mut e = editor_with("fn f() {\n    return 1;\n}\n");
+    let p = std::path::PathBuf::from("/tmp/sem_defer.rs");
+    e.path = Some(p.clone());
+    e.semantic_path = Some(p);
+    e.semantic_legend = Some(std::sync::Arc::new(vec!["keyword".to_string()]));
+    e.semantic_data = vec![1, 4, 6, 0, 0];
+    e.decode_semantic_overlay_deferring(defer_carry);
+    e
+}
+
+#[test]
+fn a_batch_decoded_in_the_first_frame_copies_the_text_only_after_it() {
+    let mut e = editor_with_a_batch(true);
+    assert_eq!(e.semantic_overlay_for_test()[1].len(), 1, "painted at once");
+    assert_eq!(e.semantic_base.len(), 0, "no copy of the text yet");
+    // The first frame is up: the copy is built, and carrying works.
+    e.settle_semantic_carry();
+    assert_eq!(e.semantic_base.len(), e.lines.len());
+    e.lines[1] = String::from("    // return 1;");
+    e.edit_seq += 1;
+    e.recompute_highlights();
+    for span in &e.semantic_overlay_for_test()[1] {
+        assert_eq!(
+            &e.lines[1][span.start as usize..span.end as usize],
+            "return"
+        );
+    }
+}
+
+#[test]
+fn an_edit_before_the_deferred_copy_drops_the_batch_instead_of_misplacing_it() {
+    let mut e = editor_with_a_batch(true);
+    e.lines[1] = String::from("    // return 1;");
+    e.edit_seq += 1;
+    e.recompute_highlights();
+    assert!(e.semantic_overlay_for_test().iter().all(Vec::is_empty));
+    e.settle_semantic_carry();
+    assert!(e.semantic_overlay_for_test().iter().all(Vec::is_empty));
+}
+
+#[test]
+fn a_theme_switch_decodes_an_untouched_batch_again_and_drops_a_moved_one() {
+    // Untouched: the overlay is rebuilt from the batch (the spans a stale
+    // palette baked are gone and the new ones are in).
+    let mut e = editor_with_a_batch(false);
+    for line in e.semantic_overlay.iter_mut() {
+        line.clear();
+    }
+    e.rehighlight_for_theme();
+    assert_eq!(e.semantic_overlay_for_test()[1].len(), 1);
+    // Moved by an edit: it cannot be decoded against the new text, so it
+    // goes until the server's reply to that edit.
+    e.lines[1] = String::from("    // return 1;");
+    e.edit_seq += 1;
+    e.recompute_highlights();
+    e.rehighlight_for_theme();
+    assert!(e.semantic_overlay_for_test().iter().all(Vec::is_empty));
 }
 
 #[test]
@@ -6174,6 +6351,140 @@ fn multi_backspace_deletes_at_every_caret() {
     // Selections are active; backspace deletes each selected "ab".
     e.multi_backspace();
     assert_eq!(e.lines, vec!["  ".to_string()]);
+}
+
+/// With the persistence pref on, a Down moves every caret one row of its
+/// own and clamps each to its own line's length.
+#[test]
+fn multi_move_down_steps_every_caret_and_clamps_to_its_own_line() {
+    let mut e = editor_with("abcd\nx\npqrs\ntail");
+    e.cursor_row = 0;
+    e.cursor_col = 3;
+    e.carets = vec![EditorSelection::new(2, 3)];
+    e.multi_move(CaretMotion::Down, false);
+    assert_eq!(e.caret_places(), vec![(1, 1), (3, 3)], "row 1 is one char");
+}
+
+/// Each caret keeps its own vertical goal column: moving the first caret onto
+/// a short line that matches the second caret's starting cell must not hand
+/// the first caret's goal column to the second caret.
+#[test]
+fn multi_move_down_keeps_each_carets_vertical_goal_separate() {
+    let mut e = editor_with("abcdefgh\nx\nabcdefgh\nabcdefgh");
+    e.cursor_row = 0;
+    e.cursor_col = 6;
+    e.carets = vec![EditorSelection::new(1, 1)];
+    e.multi_move(CaretMotion::Down, false);
+    assert_eq!(
+        e.caret_places(),
+        vec![(1, 1), (2, 1)],
+        "second caret keeps column 1 instead of inheriting the first caret's goal 6"
+    );
+    e.multi_move(CaretMotion::Down, false);
+    assert_eq!(
+        e.caret_places(),
+        vec![(2, 6), (3, 1)],
+        "first caret still restores its own goal 6 while second stays at column 1"
+    );
+}
+
+/// Two Downs on three carets over three lines keep all three, one row on.
+#[test]
+fn multi_move_down_keeps_three_carets_moving_together() {
+    let mut e = editor_with("one\ntwoooo\nthree\nfour\nfive");
+    e.cursor_row = 0;
+    e.cursor_col = 1;
+    e.carets = vec![EditorSelection::new(1, 3), EditorSelection::new(2, 4)];
+    e.multi_move(CaretMotion::Down, false);
+    e.multi_move(CaretMotion::Down, false);
+    assert_eq!(e.caret_places(), vec![(2, 1), (3, 3), (4, 4)]);
+}
+
+/// A Right at a line's end steps onto the next line, as one caret's does,
+/// while the caret below moves on its own line.
+#[test]
+fn multi_move_right_walks_off_a_line_end_like_one_caret_does() {
+    let mut e = editor_with("ab\ncd");
+    e.cursor_col = 2;
+    e.carets = vec![EditorSelection::new(1, 1)];
+    e.multi_move(CaretMotion::Right, false);
+    assert_eq!(e.caret_places(), vec![(1, 0), (1, 2)]);
+}
+
+/// Word-wise and line-end motions run at every caret.
+#[test]
+fn multi_move_word_and_line_ends_apply_at_every_caret() {
+    let mut e = editor_with("one two\nthree four");
+    e.cursor_col = 0;
+    e.carets = vec![EditorSelection::new(1, 0)];
+    e.multi_move(CaretMotion::WordRight, false);
+    assert_eq!(e.caret_places(), vec![(0, 3), (1, 5)]);
+    e.multi_move(CaretMotion::End, false);
+    assert_eq!(e.caret_places(), vec![(0, 7), (1, 10)]);
+    e.multi_move(CaretMotion::Home, false);
+    assert_eq!(e.caret_places(), vec![(0, 0), (1, 0)]);
+}
+
+/// `extend` grows a selection at every caret instead of moving the carets.
+#[test]
+fn multi_move_with_extend_selects_at_every_caret() {
+    let mut e = editor_with("abcd\nwxyz");
+    e.cursor_col = 0;
+    e.carets = vec![EditorSelection::new(1, 0)];
+    e.multi_move(CaretMotion::Right, true);
+    e.multi_move(CaretMotion::Right, true);
+    assert_eq!(e.selection.unwrap().normalised(), ((0, 0), (0, 2)));
+    assert_eq!(e.carets[0].normalised(), ((1, 0), (1, 2)));
+}
+
+/// Enter splits the line under every caret in one undo step.
+#[test]
+fn multi_newline_splits_the_line_at_every_caret() {
+    let mut e = editor_with("abc\ndef\nghi");
+    e.cursor_row = 0;
+    e.cursor_col = 1;
+    e.carets = vec![EditorSelection::new(1, 2), EditorSelection::new(2, 3)];
+    e.multi_newline();
+    assert_eq!(e.lines, ["a", "bc", "de", "f", "ghi", ""]);
+    assert_eq!(e.caret_places(), vec![(1, 0), (3, 0), (5, 0)]);
+    assert!(e.undo());
+    assert_eq!(e.lines, ["abc", "def", "ghi"], "one step");
+}
+
+/// Overlapping selections describe the same text once: Enter splits their
+/// line once, not once per caret, and no caret is left misplaced.
+#[test]
+fn multi_newline_ignores_a_caret_inside_another_selection() {
+    let mut e = editor_with("abcd");
+    e.cursor_row = 0;
+    e.cursor_col = 4;
+    e.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (0, 4),
+    });
+    e.carets = vec![EditorSelection::new(0, 2)];
+    e.multi_newline();
+    assert_eq!(e.lines, ["", ""], "the selection is replaced once");
+    assert!(!e.has_multi_cursor(), "the covered caret added no split");
+}
+
+/// Alt-clicking at the start of a selection leaves a bare caret and the
+/// selection sharing one start, and the caret can come first: the selection
+/// still owns the text, so Enter replaces it once instead of splitting in
+/// front of it and leaving `abcd` behind.
+#[test]
+fn multi_newline_ignores_a_caret_at_the_start_of_a_selection() {
+    let mut e = editor_with("abcd");
+    e.cursor_row = 0;
+    e.cursor_col = 0;
+    e.selection = None;
+    e.carets = vec![EditorSelection {
+        anchor: (0, 0),
+        head: (0, 4),
+    }];
+    e.multi_newline();
+    assert_eq!(e.lines, ["", ""], "the selection is replaced once");
+    assert!(!e.has_multi_cursor(), "the bare caret added no split");
 }
 
 fn three_foos() -> Editor {
@@ -11878,6 +12189,24 @@ fn selection_text_single_line() {
     e.cursor_col = 11;
     e.extend_selection_to_cursor();
     assert_eq!(e.selection_text(), "world");
+}
+
+/// Several carets: the terminal run gets every selection, in buffer order
+/// even when the carets were added bottom-up, one per line.
+#[test]
+fn selections_text_joins_every_caret_in_buffer_order() {
+    let e = with_carets(
+        &["let a = run();", "let b = run();", "let c = run();"],
+        &[((2, 8), (2, 13)), ((0, 8), (0, 13)), ((1, 8), (1, 13))],
+    );
+    assert_eq!(e.selections_text(), "run()\nrun()\nrun()");
+    // A caret with no area adds nothing, so a stray caret cannot inject a
+    // blank line into a run.
+    let e = with_carets(&["aa", "bb"], &[((0, 0), (0, 1)), ((1, 1), (1, 1))]);
+    assert_eq!(e.selections_text(), "a");
+    // No selections at all: empty, so the caller falls back to the line.
+    let e = with_carets(&["aa"], &[((0, 1), (0, 1))]);
+    assert_eq!(e.selections_text(), "");
 }
 
 #[test]
@@ -17813,6 +18142,50 @@ fn sort_lines_without_selection_sorts_whole_buffer() {
     assert_eq!(e.lines, vec!["a", "b", "c"]);
 }
 
+/// #1018: Sort Lines uses a locale-style collation key (case-folded and
+/// diacritic-folded primary order, unaccented before accented, lowercase
+/// before uppercase) instead of raw UTF-8 byte order, and Descending is its
+/// exact reverse.
+#[test]
+fn sort_lines_collates_case_and_diacritics_like_vscode() {
+    let input = "banana\nzebra\nApple\n\u{00c9}clair\ncherry\napple\neclair\nBanana";
+    let mut e = editor_with(input);
+    e.sort_lines(true);
+    let expected_asc = vec![
+        "apple",
+        "Apple",
+        "banana",
+        "Banana",
+        "cherry",
+        "eclair",
+        "\u{00c9}clair",
+        "zebra",
+    ];
+    assert_eq!(e.lines, expected_asc);
+
+    // Descending is the reverse of the same collation order.
+    e.sort_lines(false);
+    let mut expected_desc = expected_asc;
+    expected_desc.reverse();
+    assert_eq!(e.lines, expected_desc);
+
+    // Also verify unaccented vs accented, diacritic position, and lowercase vs
+    // uppercase ties.
+    let mut ties = editor_with("\u{00c9}clair\nEclair\n\u{00e9}clair\neclair");
+    ties.sort_lines(true);
+    assert_eq!(
+        ties.lines,
+        vec!["eclair", "Eclair", "\u{00e9}clair", "\u{00c9}clair"]
+    );
+
+    // Secondary diacritic comparison respects per-character position (an
+    // accented earlier letter sorts after an unaccented earlier letter even
+    // when a later letter carries an accent).
+    let mut pos = editor_with("c\u{00e1}f\u{00e9}\ncaf\u{00e9}\ncafe");
+    pos.sort_lines(true);
+    assert_eq!(pos.lines, vec!["cafe", "caf\u{00e9}", "c\u{00e1}f\u{00e9}"]);
+}
+
 // ---- Trim Trailing Whitespace ----
 
 #[test]
@@ -18024,6 +18397,140 @@ fn set_linked_ranges_rejects_multiline_and_singleton_sets() {
     );
     e.set_linked_ranges(&[(0, 1, 0, 2)]);
     assert!(!e.has_linked_ranges(), "a single range cannot mirror");
+}
+
+/// #1077: selecting a tag name (double-click / Ctrl+D) and typing the new name
+/// must mirror across the closing tag instead of dropping the link on the
+/// first keystroke, while selections that cross outside the linked range must
+/// still be rejected.
+#[test]
+fn linked_editing_mirrors_typing_over_selected_tag_name() {
+    let mut e = editor_with("<div class=\"card\">\n  <p>Hello</p>\n</div>");
+    e.set_linked_ranges(&[(0, 1, 0, 4), (2, 2, 2, 5)]);
+    e.cursor_row = 0;
+    e.cursor_col = 4;
+    e.selection = Some(EditorSelection {
+        anchor: (0, 1),
+        head: (0, 4),
+    });
+    for ch in "section".chars() {
+        e.insert_char(ch);
+        assert!(e.mirror_linked_edit(), "char '{ch}' must mirror");
+    }
+    assert_eq!(e.lines[0], "<section class=\"card\">");
+    assert_eq!(e.lines[2], "</section>");
+
+    // Same-row pair with reverse selection (head at start of range).
+    let mut same = editor_with("<div>hi</div>");
+    same.set_linked_ranges(&[(0, 1, 0, 4), (0, 9, 0, 12)]);
+    same.cursor_row = 0;
+    same.cursor_col = 1;
+    same.selection = Some(EditorSelection {
+        anchor: (0, 4),
+        head: (0, 1),
+    });
+    for ch in "span".chars() {
+        same.insert_char(ch);
+        assert!(same.mirror_linked_edit(), "same-row '{ch}' must mirror");
+    }
+    assert_eq!(same.lines[0], "<span>hi</span>");
+
+    // Same-row pair replacing the CLOSING tag: shrinking the earlier opening
+    // tag must rebase `cursor_col` so subsequent keystrokes stay inside the
+    // closing tag rather than landing after `>`.
+    let mut closing = editor_with("<div>hi</div>");
+    closing.set_linked_ranges(&[(0, 1, 0, 4), (0, 9, 0, 12)]);
+    closing.cursor_row = 0;
+    closing.cursor_col = 12;
+    closing.selection = Some(EditorSelection {
+        anchor: (0, 9),
+        head: (0, 12),
+    });
+    for ch in "span".chars() {
+        closing.insert_char(ch);
+        assert!(
+            closing.mirror_linked_edit(),
+            "closing-tag '{ch}' must mirror"
+        );
+        assert!(
+            closing.linked_ranges_contain(closing.cursor_row, closing.cursor_col),
+            "caret must stay inside closing range after '{ch}' (col={}, line={:?})",
+            closing.cursor_col,
+            closing.lines[0]
+        );
+    }
+    assert_eq!(closing.lines[0], "<span>hi</span>");
+    assert_eq!(closing.cursor_col, 14);
+
+    // Partial selection inside the tag name (`iv` -> `l`).
+    let mut partial = editor_with("<div>\n</div>");
+    partial.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    partial.cursor_row = 0;
+    partial.cursor_col = 4;
+    partial.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (0, 4),
+    });
+    partial.insert_char('l');
+    assert!(partial.mirror_linked_edit());
+    assert_eq!(partial.lines[0], "<dl>");
+    assert_eq!(partial.lines[1], "</dl>");
+
+    // Negative: selection extending outside the linked range (`<d` includes `<`)
+    // must clear the set rather than corrupting the closing tag.
+    let mut outside_left = editor_with("<div>\n</div>");
+    outside_left.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    outside_left.cursor_row = 0;
+    outside_left.cursor_col = 2;
+    outside_left.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (0, 2),
+    });
+    outside_left.insert_char('x');
+    assert!(!outside_left.mirror_linked_edit());
+    assert!(!outside_left.has_linked_ranges());
+    assert_eq!(outside_left.lines[1], "</div>");
+
+    // Negative: selection extending past the end of the linked range (`div `)
+    // must also be rejected.
+    let mut outside_right = editor_with("<div class=\"c\">\n</div>");
+    outside_right.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    outside_right.cursor_row = 0;
+    outside_right.cursor_col = 1;
+    outside_right.selection = Some(EditorSelection {
+        anchor: (0, 5),
+        head: (0, 1),
+    });
+    outside_right.insert_char('x');
+    assert!(!outside_right.mirror_linked_edit());
+    assert!(!outside_right.has_linked_ranges());
+    assert_eq!(outside_right.lines[1], "</div>");
+
+    // Snippet placeholder with linked ranges active: mirroring a much longer
+    // replacement (`div` -> `section`, +4 chars) must rebase later snippet tab
+    // stops on the same row in the same coordinate space as `snippet_next()`.
+    let mut snip = editor_with("");
+    snip.expand_snippet("<${1:div}></div>${2:hello}$0", 0);
+    assert_eq!(snip.lines[0], "<div></div>hello");
+    assert_eq!(snip.selection_text(), "div");
+    snip.set_linked_ranges(&[(0, 1, 0, 4), (0, 7, 0, 10)]);
+    for ch in "section".chars() {
+        snip.insert_char(ch);
+        assert!(snip.mirror_linked_edit());
+    }
+    assert_eq!(snip.lines[0], "<section></section>hello");
+    assert!(snip.snippet_next());
+    assert_eq!(
+        snip.selection_text(),
+        "hello",
+        "pending snippet stop must track sibling tag growth across multi-char growth"
+    );
+    assert!(snip.snippet_next());
+    assert_eq!(
+        snip.cursor_col,
+        "<section></section>hello".len(),
+        "final $0 stop must land at EOL"
+    );
 }
 
 #[test]
@@ -19864,6 +20371,50 @@ fn scan_color_swatches_recognizes_rgb_and_hsl() {
 }
 
 #[test]
+fn scan_color_swatches_recognizes_code_level_rgb_constructors() {
+    let line = "const C: Color = Color::Rgb(0xeb, 0xcb, 0x8b);";
+    let out = scan_color_swatches(&[String::from(line)], false);
+    assert_eq!(out[0].len(), 1, "found: {:?}", out[0]);
+    let (from, to, bg, fg) = out[0][0];
+    let start = line.find("Color::Rgb").unwrap();
+    assert_eq!((from, to), (start, line.find(')').unwrap() + 1));
+    assert_eq!(bg, Color::Rgb(0xeb, 0xcb, 0x8b));
+    assert_eq!(fg, Color::Black, "dark ink on a light colour");
+    for (text, rgb) in [
+        ("Rgb(235, 203, 139)", (235, 203, 139)),
+        ("Color::Rgb(0x1E, 0xFF_u8, 7,)", (0x1e, 0xff, 7)),
+        ("Color::from_rgb(1, 2, 3)", (1, 2, 3)),
+        ("x = from_rgb(0, 0, 0x80)", (0, 0, 0x80)),
+    ] {
+        let out = scan_color_swatches(&[String::from(text)], false);
+        assert_eq!(out[0].len(), 1, "{text}: {:?}", out[0]);
+        assert_eq!(out[0][0].2, Color::Rgb(rgb.0, rgb.1, rgb.2), "{text}");
+    }
+    // The alpha forms, and the `image` crate's array form.
+    for (text, rgb) in [
+        ("Rgba([0xe9, 0x7c, 0x41, 0xff])", (0xe9, 0x7c, 0x41)),
+        ("Rgba([0xff, 0xff, 0xff, 0xff]));", (255, 255, 255)),
+        ("Color::Rgba(1, 2, 3, 128)", (1, 2, 3)),
+        ("Rgb([1, 2, 3])", (1, 2, 3)),
+    ] {
+        let out = scan_color_swatches(&[String::from(text)], false);
+        assert_eq!(out[0].len(), 1, "{text}: {:?}", out[0]);
+        assert_eq!(out[0][0].2, Color::Rgb(rgb.0, rgb.1, rgb.2), "{text}");
+        assert_eq!(out[0][0].0, 0, "{text}: from the constructor's name");
+        assert_eq!(out[0][0].1, text.find(')').unwrap() + 1, "{text}");
+    }
+    // Not a colour: a number out of range.
+    for text in [
+        "Color::Rgb(256, 0, 0)",
+        "Color::Rgb(r, g, b)",
+        "Color::Rgb(1, 2)",
+    ] {
+        let out = scan_color_swatches(&[String::from(text)], false);
+        assert!(out[0].is_empty(), "{text}: {:?}", out[0]);
+    }
+}
+
+#[test]
 fn scan_color_swatches_ignores_hex_like_identifiers() {
     // A hex digit run of invalid CSS length (12 digits, immediately
     // followed by another hex digit) must not match as any color form.
@@ -19938,6 +20489,106 @@ fn plain_text_color_swatch_scan_is_gated_by_buffer_size() {
     assert!(
         e.color_swatches.iter().all(Vec::is_empty),
         "an oversized buffer opts out of the color-swatch scan"
+    );
+}
+
+#[test]
+fn a_big_buffer_still_tints_the_literals_it_draws() {
+    let mut e = editor_with("");
+    e.lines = vec![String::from("x = Color::Rgb(0xff, 0, 0);")];
+    e.lines.extend(vec![
+        "y".repeat(64 * 1024);
+        COLOR_SWATCH_SCAN_MAX_BYTES / (64 * 1024) + 2
+    ]);
+    e.recompute_highlights();
+    assert!(e.color_swatches.is_empty(), "no whole-buffer table");
+    let buf = guide_buf(&mut e, 60, 6);
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let y0 = e.last_inner.y;
+    assert_eq!(buf[(text_x + 4, y0)].bg, Color::Rgb(255, 0, 0));
+    assert_ne!(buf[(text_x, y0)].bg, Color::Rgb(255, 0, 0));
+}
+
+#[test]
+fn scan_color_swatches_in_window_bounds_scan_and_handles_split_utf8_and_boundaries() {
+    // Multi-byte UTF-8 prefix before the window + a literal split across the
+    // visible slice edge + a far off-screen literal past 1 MB + an unclosed
+    // constructor that must not scan past the window end.
+    let prefix = "é".repeat(200); // 400 bytes, 200 chars
+    let visible = "x = Color::Rgb(0xff, 0x00, 0x00); Color::Rgb(";
+    let line = format!(
+        "{prefix}{visible}{} #00ff00",
+        "z".repeat(COLOR_SWATCH_SCAN_MAX_BYTES)
+    );
+    let prefix_bytes = prefix.len();
+    let prefix_chars = 200;
+    // Slice right through the middle of `Color::Rgb(0xff, 0x00, 0x00)`:
+    // first half ends inside the call, second half starts inside it.
+    let split = prefix_bytes + "x = Color::Rgb(".len();
+    let first_half = scan_color_swatches_in_window(&line, prefix_bytes, split, prefix_chars, false);
+    assert_eq!(first_half.len(), 1, "first half sees the split literal");
+    assert_eq!(first_half[0].0, prefix_chars + 4);
+    assert_eq!(
+        first_half[0].1,
+        prefix_chars + "x = Color::Rgb(0xff, 0x00, 0x00)".len()
+    );
+    assert_eq!(first_half[0].2, Color::Rgb(255, 0, 0));
+
+    let second_half = scan_color_swatches_in_window(
+        &line,
+        split,
+        prefix_bytes + visible.len(),
+        prefix_chars + "x = Color::Rgb(".len(),
+        false,
+    );
+    assert_eq!(
+        second_half, first_half,
+        "second half sees the exact same char span and ignores off-screen #00ff00"
+    );
+
+    // Empty visible slice returns nothing.
+    assert!(scan_color_swatches_in_window(&line, split, split, prefix_chars, false).is_empty());
+
+    // Negative check: window slicing keeps left-boundary rejection intact
+    // (`x::Rgb(...)` and `foo#aabbcc` right at the window start stay rejected).
+    let glued = format!("{}x::Rgb(1, 2, 3) foo#aabbcc", "a".repeat(200));
+    let glued_start = 200 + 3; // right at `Rgb(`
+    assert!(
+        scan_color_swatches_in_window(&glued, glued_start, glued.len(), glued_start, false)
+            .is_empty(),
+        "left-glued constructors and hex fragments must stay rejected across a window boundary"
+    );
+}
+
+#[test]
+fn a_big_wrapped_single_line_tints_split_swatch_on_both_rows() {
+    let mut e = editor_with("");
+    // One >1 MB line with a literal wider than the wrapped text column so it
+    // splits across row 0 and row 1.
+    let tail = "z".repeat(COLOR_SWATCH_SCAN_MAX_BYTES + 1024);
+    e.lines = vec![format!("Color::Rgb(0xff, 0, 0) {tail}")];
+    e.wrap_override = Some(true);
+    e.recompute_highlights();
+    assert!(e.color_swatches.is_empty(), "no whole-buffer table");
+    let buf = guide_buf(&mut e, 24, 8);
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let y0 = e.last_inner.y;
+    let y1 = y0 + 1;
+    let tinted_on_row = |y: u16| {
+        (text_x..e.last_inner.x + e.last_inner.width)
+            .filter(|&x| buf[(x, y)].bg == Color::Rgb(255, 0, 0))
+            .count()
+    };
+    let r0 = tinted_on_row(y0);
+    let r1 = tinted_on_row(y1);
+    assert!(
+        r0 > 0 && r1 > 0,
+        "split swatch must tint on both wrapped rows (row0={r0}, row1={r1})"
+    );
+    assert_eq!(
+        r0 + r1,
+        "Color::Rgb(0xff, 0, 0)".len(),
+        "every character of the split literal is tinted exactly once"
     );
 }
 
@@ -20883,8 +21534,19 @@ fn emmet_drops_any_active_selection() {
 #[test]
 fn indentation_to_spaces_converts_only_leading_tabs() {
     let mut e = editor_with("\tfoo\n\t\tbar\nbaz\ta");
+    e.set_indent_style(IndentStyle {
+        use_spaces: false,
+        width: 4,
+    });
     e.indentation_to_spaces();
     assert_eq!(e.lines, vec!["    foo", "        bar", "baz\ta"]);
+    assert_eq!(
+        e.indent_style(),
+        IndentStyle {
+            use_spaces: true,
+            width: 4,
+        }
+    );
 }
 
 #[test]
@@ -20893,6 +21555,72 @@ fn indentation_to_tabs_converts_leading_space_groups() {
     e.indentation_to_tabs();
     // 4 spaces -> 1 tab; 6 spaces -> 1 tab + 2 leftover; interior spaces stay.
     assert_eq!(e.lines, vec!["\tfoo", "\t  bar", "b  c"]);
+    assert_eq!(
+        e.indent_style(),
+        IndentStyle {
+            use_spaces: false,
+            width: 4,
+        }
+    );
+}
+
+/// #1087: Converting indentation to tabs must switch the buffer into Tabs
+/// mode so subsequent Enter / Tab keep using tabs, and Tab in Spaces mode must
+/// pad from the caret's visual column (counting `\t` up to its tab stop).
+#[test]
+fn convert_indentation_updates_style_and_tab_pads_by_visual_column() {
+    let mut e = editor_with("def f(x):\n    if x:\n        return 1");
+    assert!(e.indent_style().use_spaces);
+    e.indentation_to_tabs();
+    assert!(!e.indent_style().use_spaces);
+    assert_eq!(e.indent_style().width, 4);
+    // Pressing Tab now inserts a tab, not spaces.
+    e.cursor_row = 1;
+    e.cursor_col = 0;
+    e.indent_at_cursor();
+    assert_eq!(e.lines[1], "\t\tif x:");
+
+    // Even a flat buffer with no leading whitespace still switches indent style.
+    let mut flat = editor_with("plain");
+    flat.indentation_to_tabs();
+    assert!(!flat.indent_style().use_spaces);
+    flat.indentation_to_spaces();
+    assert!(flat.indent_style().use_spaces);
+
+    // Tab in Spaces mode after a leading `\t` (visual col 4) pads 4 spaces to
+    // visual col 8, not 3 spaces to char col 4.
+    let mut mixed = editor_with("\tb = 2");
+    mixed.set_indent_style(IndentStyle {
+        use_spaces: true,
+        width: 4,
+    });
+    mixed.cursor_row = 0;
+    mixed.cursor_col = 1;
+    mixed.indent_at_cursor();
+    assert_eq!(mixed.lines[0], "\t    b = 2");
+
+    // A tab after 1 space reaches visual col 4, so the next Tab adds 4 spaces.
+    let mut lead_space_tab = editor_with(" \tx");
+    lead_space_tab.set_indent_style(IndentStyle {
+        use_spaces: true,
+        width: 4,
+    });
+    lead_space_tab.cursor_row = 0;
+    lead_space_tab.cursor_col = 2;
+    lead_space_tab.indent_at_cursor();
+    assert_eq!(lead_space_tab.lines[0], " \t    x");
+
+    // A multi-codepoint emoji grapheme (`👍🏽`, 2 display cells) pads 2 spaces
+    // to column 4, matching how the renderer measures the cluster.
+    let mut emoji = editor_with("👍🏽x");
+    emoji.set_indent_style(IndentStyle {
+        use_spaces: true,
+        width: 4,
+    });
+    emoji.cursor_row = 0;
+    emoji.cursor_col = 2; // after `👍` + skin-tone modifier
+    emoji.indent_at_cursor();
+    assert_eq!(emoji.lines[0], "👍🏽  x");
 }
 
 /// Issue #211: VS Code's editor.detectIndentation. Opening a file
@@ -22776,4 +23504,654 @@ fn a_viewer_forgets_the_new_file_it_replaced() {
         assert_eq!(e.views_filled(), [view]);
         assert!(!e.disk_expect_absent, "{view} must forget the new file");
     }
+}
+
+// ---- Align Cursors (Alt+A, Alt+F, Ctrl+Alt+A, Ctrl+Alt+L) ----
+
+/// One caret, as the `(anchor, head)` pair `with_carets` takes.
+type CaretPair = ((usize, usize), (usize, usize));
+
+/// An editor over `lines` with a selection at each `(anchor, head)` pair, the
+/// first of them the primary.
+fn with_carets(lines: &[&str], sels: &[CaretPair]) -> Editor {
+    let mut e = editor_with(&lines.join("\n"));
+    let all: Vec<EditorSelection> = sels
+        .iter()
+        .map(|&(anchor, head)| EditorSelection { anchor, head })
+        .collect();
+    e.set_selections(&all);
+    e
+}
+
+/// A caret sitting inside another caret's selection must not split the line
+/// twice. Alt-clicking between the letters of a selected word is one gesture
+/// that does exactly this: the interior caret gives way, so the selection is
+/// replaced by a single line break — exactly what Enter does with one
+/// selection — and a caret on another line still splits that line.
+#[test]
+fn a_caret_inside_a_selection_does_not_split_the_line_twice() {
+    let mut e = with_carets(
+        &["abcd", "xy"],
+        &[((0, 0), (0, 4)), ((0, 2), (0, 2)), ((1, 1), (1, 1))],
+    );
+    e.multi_newline();
+    assert_eq!(e.lines, ["", "", "x", "y"]);
+}
+
+/// Three selections over one another — starts at 3, 5 and 9, lengths 2, 4 and
+/// 1 — are one column, and every start comes out in column 9 with every
+/// selection four long.
+#[test]
+fn align_cursors_pads_every_selection_into_one_column() {
+    let mut e = with_carets(
+        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
+        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
+    );
+    e.align_cursors();
+    assert_eq!(e.lines[0], "abc      de  fghijklm", "6 in front, 2 behind");
+    assert_eq!(e.lines[1], "abcde    fghijklm", "4 in front, none behind");
+    assert_eq!(e.lines[2], "abcdefghij   klm", "nothing in front, 3 behind");
+    for row in 0..3 {
+        let aligned: String = e.lines[row].chars().skip(9).take(4).collect();
+        assert_eq!(
+            aligned.trim_end(),
+            ["de", "fghi", "j"][row],
+            "selection {row} starts in column 9"
+        );
+        assert_eq!(aligned.chars().count(), 4, "and is as long as the longest");
+    }
+    // The carets end up at the end of their padded selections, crouched on
+    // the same column, with multi-cursor still on.
+    let heads: Vec<(usize, usize)> = e.caret_places();
+    assert_eq!(heads, [(0, 13), (1, 13), (2, 13)]);
+    assert_eq!(e.caret_selections().len(), 3);
+}
+
+#[test]
+fn align_cursors_pad_front_right_aligns_the_text() {
+    let mut e = with_carets(
+        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
+        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
+    );
+    e.align_cursors_pad_front();
+    assert_eq!(e.lines[0], "abc        defghijklm");
+    assert_eq!(e.lines[1], "abcde    fghijklm");
+    assert_eq!(e.lines[2], "abcdefghi   jklm");
+    for (row, text) in ["de", "fghi", "j"].iter().enumerate() {
+        let line: Vec<char> = e.lines[row].chars().collect();
+        let end = 13;
+        let start = end - text.chars().count();
+        let selected: String = line[start..end].iter().collect();
+        assert_eq!(&selected, text, "the text ends in column 13 on row {row}");
+    }
+}
+
+#[test]
+fn align_cursors_using_tabs_snaps_to_tab_stops() {
+    let mut e = with_carets(
+        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
+        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
+    );
+    e.align_cursors_using_tabs(4);
+    // Starts at 3, 5 and 9 all move to the 12 stop (a tab cannot stand still,
+    // so the right-most start goes up to the next stop and the others follow
+    // it), then end padding takes each selection to 16, a selection already
+    // four wide included — it needs none.
+    assert_eq!(e.lines[0], "abc\t\t\tde\tfghijklm");
+    assert_eq!(e.lines[1], "abcde\t\tfghijklm");
+    assert_eq!(e.lines[2], "abcdefghi\tj\tklm");
+    for (row, prefix, tabs) in [(0, "abc", 3), (1, "abcde", 2), (2, "abcdefghi", 1)] {
+        assert!(
+            e.lines[row].starts_with(&format!("{prefix}{}", "\t".repeat(tabs))),
+            "row {row} snaps its start onto a stop: {:?}",
+            e.lines[row]
+        );
+    }
+}
+
+/// A tab already in the line moves the selection on screen, so columns are
+/// counted in cells, not characters: the two `foo`s below start at cells 4
+/// and 5 and only one space is needed.
+#[test]
+fn align_cursors_measures_existing_tabs_in_columns() {
+    let mut e = with_carets(&["\tfoo", "\t foo"], &[((0, 1), (0, 4)), ((1, 2), (1, 5))]);
+    e.align_cursors();
+    assert_eq!(e.lines[0], "\t foo", "one column of padding, not two");
+    assert_eq!(e.lines[1], "\t foo");
+    for row in 0..2 {
+        let line: Vec<char> = e.lines[row].chars().collect();
+        assert_eq!(line[2..5].iter().collect::<String>(), "foo");
+    }
+}
+
+/// Wide glyphs take the cells the renderer gives them, so a `界` before a
+/// selection moves it one cell further than its code-point count suggests.
+/// These two `foo`s already start in the same column, so nothing is padded —
+/// counting code points would push the first line a cell out of line.
+#[test]
+fn align_cursors_measures_wide_glyphs_in_cells() {
+    let mut e = with_carets(
+        &["界  foo", "ab  foo"],
+        &[((0, 3), (0, 6)), ((1, 4), (1, 7))],
+    );
+    e.align_cursors();
+    assert_eq!(
+        e.lines,
+        ["界  foo", "ab  foo"],
+        "same column already, nothing to pad"
+    );
+    let cell = |row: usize, col: usize| {
+        let prefix: String = e.lines[row].chars().take(col).collect();
+        unicode_width::UnicodeWidthStr::width(prefix.as_str())
+    };
+    let places = e.caret_places();
+    assert_eq!(
+        cell(places[0].0, places[0].1),
+        cell(places[1].0, places[1].1),
+        "both selections end in one screen column"
+    );
+}
+
+/// Align Line Last Cursors inserts at column 0, as the extension does. On a
+/// tab-indented line the tab then jumps to the same stop and swallows the
+/// space, so the line does not move — the extension's own known limitation
+/// (yo1dog/vscode-cursor-align#14), kept here rather than quietly diverging.
+#[test]
+fn align_line_last_cursors_inserts_at_column_zero_as_the_extension_does() {
+    let mut e = with_carets(&["\tx", "\txy"], &[((0, 2), (0, 2)), ((1, 3), (1, 3))]);
+    e.align_line_last_cursors();
+    assert_eq!(e.lines[0], " \tx", "the space lands before the tab");
+    assert_eq!(e.lines[1], "\txy");
+}
+
+/// The extension's signature case: two selections on one line are two columns,
+/// and each column is padded on its own — the first column's width feeds the
+/// second's start, so the second one lines up too.
+#[test]
+fn align_cursors_treats_two_selections_on_a_line_as_two_columns() {
+    let mut e = with_carets(
+        &["aaa  bbb", "aa  bb"],
+        &[
+            ((0, 0), (0, 3)),
+            ((0, 5), (0, 8)),
+            ((1, 0), (1, 2)),
+            ((1, 4), (1, 6)),
+        ],
+    );
+    e.align_cursors();
+    assert_eq!(e.lines[0], "aaa  bbb", "already the widest in both columns");
+    assert_eq!(
+        e.lines[1], "aa   bb ",
+        "one column of padding in each column"
+    );
+}
+
+/// Two groups on one row: the second is aligned against where its selections
+/// stand after the first group's padding, not against the original columns.
+#[test]
+fn align_cursors_counts_a_later_groups_earlier_padding() {
+    let mut e = with_carets(
+        &["a----b", "abc--d"],
+        &[
+            ((0, 0), (0, 1)),
+            ((0, 5), (0, 6)),
+            ((1, 0), (1, 3)),
+            ((1, 5), (1, 6)),
+        ],
+    );
+    e.align_cursors();
+    assert_eq!(e.lines[0], "a  ----b");
+    assert_eq!(e.lines[1], "abc--  d");
+}
+
+/// A caret at the end of a selection shares its address with the next
+/// column front padding. It stays in front of that padding, as an end caret
+/// should, instead of being carried along past it on one row only.
+#[test]
+fn align_cursors_keeps_an_end_caret_before_the_next_columns_padding() {
+    let mut e = with_carets(
+        &["ab", "x---y"],
+        &[
+            ((0, 0), (0, 1)),
+            ((0, 1), (0, 2)),
+            ((1, 0), (1, 1)),
+            ((1, 4), (1, 5)),
+        ],
+    );
+    e.align_cursors();
+    assert_eq!(e.lines[0], "a   b", "three cells of front padding");
+    assert_eq!(e.lines[1], "x---y", "nothing to pad");
+    assert_eq!(
+        e.caret_places(),
+        [(0, 1), (0, 5), (1, 1), (1, 5)],
+        "both end carets of the first column stay in column 1"
+    );
+}
+
+/// A bare caret has no selection end of its own, so front padding inserted
+/// exactly at it is its own and has to carry it into the column instead of
+/// being left behind.
+#[test]
+fn align_cursors_carries_a_bare_caret_into_the_column() {
+    let mut e = with_carets(&["ab", "abcd"], &[((0, 1), (0, 1)), ((1, 4), (1, 4))]);
+    e.align_cursors();
+    assert_eq!(e.lines[0], "a   b", "three cells of front padding");
+    assert_eq!(
+        e.caret_places(),
+        [(0, 4), (1, 4)],
+        "both bare carets end up in column 4"
+    );
+}
+
+/// Tabs cannot stop short of a stop, so the end they are padded to is the
+/// next stop at or after the longest selection: both selections end in the
+/// same cell instead of one running past the other.
+#[test]
+fn align_cursors_using_tabs_ends_every_selection_on_the_same_stop() {
+    let mut e = with_carets(&["abcdef", "abcdef"], &[((0, 1), (0, 3)), ((1, 2), (1, 3))]);
+    e.align_cursors_using_tabs(4);
+    assert_eq!(e.lines[0], "a\tbc\tdef");
+    assert_eq!(e.lines[1], "ab\tc\tdef");
+    for (row, want) in [(0usize, 8usize), (1, 8)] {
+        let mut cell = 0;
+        for c in e.lines[row].chars() {
+            if cell >= want {
+                break;
+            }
+            cell += if c == '\t' { 4 - cell % 4 } else { 1 };
+        }
+        assert!(cell >= want, "row {row} reaches cell {want}");
+    }
+}
+
+#[test]
+fn align_cursors_using_tabs_follows_the_buffers_own_tab_width() {
+    // The same carets on an 8-wide grid reach the next stop instead: 3, 5 and
+    // 9 all land on 16, and the end padding on 24.
+    let mut e = with_carets(
+        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
+        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
+    );
+    e.align_cursors_using_tabs(8);
+    // Starts 3, 5 and 9 all move to the 16 stop; every end then reaches the
+    // 24 stop, the one at or after the longest selection, so the ends line up
+    // on a stop too.
+    assert_eq!(e.lines[0], "abc\t\tde\tfghijklm");
+    assert_eq!(e.lines[1], "abcde\t\tfghi\tjklm");
+    assert_eq!(e.lines[2], "abcdefghi\tj\tklm");
+}
+
+#[test]
+fn align_line_last_cursors_lines_up_the_line_ends() {
+    let mut e = with_carets(
+        &["abcdefg", "abcdefghi", "abc"],
+        &[((0, 3), (0, 5)), ((1, 0), (1, 9)), ((2, 0), (2, 2))],
+    );
+    e.align_line_last_cursors();
+    assert_eq!(e.lines[0], "    abcdefg", "5 out of 9: 4 spaces in front");
+    assert_eq!(e.lines[1], "abcdefghi", "already the right-most");
+    // The end that lines up is the selection's, not the line's: row 2's
+    // selection stops at column 2, so it moves 7 columns, not 6.
+    assert_eq!(e.lines[2], "       abc", "2 out of 9: 7 spaces in front");
+}
+
+#[test]
+fn align_cursors_leaves_already_aligned_selections_alone() {
+    let lines = ["ab   cd", "ef   gh"];
+    let mut e = with_carets(&lines, &[((0, 5), (0, 7)), ((1, 5), (1, 7))]);
+    let steps = e.undo_history_size().0;
+    e.align_cursors();
+    assert_eq!(e.lines, lines);
+    assert_eq!(
+        e.undo_history_size().0,
+        steps,
+        "nothing to pad, no undo step"
+    );
+}
+
+#[test]
+fn every_align_command_is_a_noop_with_fewer_than_two_carets() {
+    let mut e = editor_with("abcdef\nghijkl");
+    e.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (0, 4),
+    });
+    e.cursor_row = 0;
+    e.cursor_col = 4;
+    let steps = e.undo_history_size().0;
+    e.align_cursors();
+    e.align_cursors_pad_front();
+    e.align_cursors_using_tabs(4);
+    e.align_line_last_cursors();
+    assert_eq!(e.lines, ["abcdef", "ghijkl"]);
+    assert_eq!(
+        e.undo_history_size().0,
+        steps,
+        "no command adds an undo step"
+    );
+    assert!(e.carets.is_empty());
+}
+
+#[test]
+fn each_align_command_is_one_undo_step() {
+    let lines = ["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"];
+    for command in 0..4 {
+        let mut e = with_carets(
+            &lines,
+            &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
+        );
+        let steps = e.undo_history_size().0;
+        let applied = match command {
+            0 => e.align_cursors(),
+            1 => e.align_cursors_pad_front(),
+            2 => e.align_cursors_using_tabs(4),
+            _ => e.align_line_last_cursors(),
+        };
+        assert!(applied, "command {command} had something to align");
+        assert_eq!(
+            e.undo_history_size().0,
+            steps + 1,
+            "command {command} is one step"
+        );
+        assert!(e.undo());
+        assert_eq!(e.lines, lines, "command {command} undoes in one press");
+    }
+}
+
+/// Grouping follows the columns on screen, not the char indices: once a tab
+/// has pushed a line right, `xx` at cells 4..6 and `yy` at 5..6 are one
+/// column even though their char starts are 1 and 5. Measured in chars they
+/// look like two groups, and the command would pad neither.
+#[test]
+fn align_cursors_groups_selections_by_display_cells() {
+    let mut e = with_carets(&["\txx!", "abcdey?"], &[((0, 1), (0, 3)), ((1, 5), (1, 6))]);
+    e.align_cursors();
+    assert_eq!(
+        e.lines[0], "\t xx!",
+        "one space past the tab, to reach cell 5"
+    );
+    assert_eq!(e.lines[1], "abcdey ?", "none in front, one behind");
+    // Both carets end in one cell on screen, the tab in front counted.
+    let places = e.caret_places();
+    let cell = |&(row, col): &(usize, usize)| {
+        e.lines[row]
+            .chars()
+            .take(col)
+            .fold(0, |c, ch| c + if ch == '\t' { 4 - c % 4 } else { 1 })
+    };
+    assert_eq!(
+        cell(&places[0]),
+        cell(&places[1]),
+        "both selections end in one column"
+    );
+}
+
+/// A jump to the end of the longest line keeps the caret on screen: its
+/// cell after the last character needs one more column of scroll than the
+/// text's extent offers, which only the wheel and the bar are held to.
+#[test]
+fn the_caret_after_the_last_character_of_the_longest_line_is_on_screen() {
+    let mut e = editor_with(&"a".repeat(100));
+    render_at(&mut e, 30, 6);
+    e.goto_visual_col(101);
+    let buf = guide_buf(&mut e, 30, 6);
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let (cx, cy) = e.cursor_screen_pos().expect("the caret is on screen");
+    assert!(
+        cx >= text_x && cx < e.last_inner.x + e.last_inner.width,
+        "{cx}"
+    );
+    assert_eq!(buf[(cx, cy)].symbol(), " ", "past the last 'a'");
+    assert_eq!(buf[(cx - 1, cy)].symbol(), "a", "right after the last 'a'");
+    // The wheel still stops at the text's own end.
+    e.scroll_right_by(500);
+    render_at(&mut e, 30, 6);
+    let text_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
+    assert_eq!(
+        e.scroll_col,
+        100 - text_w,
+        "the wheel cannot go past the text"
+    );
+}
+
+#[test]
+fn widening_the_pane_recomputes_the_caret_scroll_allowance() {
+    let mut e = editor_with(&"a".repeat(100));
+    render_at(&mut e, 30, 6);
+    e.goto_visual_col(101);
+    render_at(&mut e, 30, 6);
+    let narrow_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
+    assert_eq!(
+        e.scroll_col,
+        100 - narrow_w + 1,
+        "narrow pane keeps one extra column for the end-of-line caret"
+    );
+
+    // Widen past the line length: the whole line and caret fit, so scroll_col
+    // must clamp back to 0 instead of keeping the stale narrow offset.
+    render_at(&mut e, 140, 6);
+    assert_eq!(
+        e.scroll_col, 0,
+        "widening the pane must drop the stale caret scroll offset"
+    );
+
+    // Negative check: widening partially recomputes the allowance for the new width.
+    render_at(&mut e, 30, 6);
+    e.goto_visual_col(101);
+    render_at(&mut e, 30, 6);
+    render_at(&mut e, 70, 6);
+    let mid_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
+    assert_eq!(
+        e.scroll_col,
+        100 - mid_w + 1,
+        "partial widen recomputes the end-of-line caret allowance for the new width"
+    );
+}
+
+/// Up and Down carry the column over a line too short to hold it, as Vim
+/// does: through an empty line the caret comes back out on the column it
+/// went in on, wrapped or not.
+#[test]
+fn up_and_down_carry_the_column_through_empty_and_short_lines() {
+    for wrap in [false, true] {
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        let mut e = editor_with(&format!("{long}\n\nab\n{long}\n"));
+        e.wrap_override = Some(wrap);
+        render_at(&mut e, 60, 10);
+        e.cursor_col = 20;
+        e.move_down();
+        assert_eq!((e.cursor_row, e.cursor_col), (1, 0), "wrap {wrap}");
+        e.move_down();
+        assert_eq!((e.cursor_row, e.cursor_col), (2, 2), "wrap {wrap}");
+        e.move_down();
+        assert_eq!((e.cursor_row, e.cursor_col), (3, 20), "wrap {wrap}");
+        e.move_up();
+        e.move_up();
+        e.move_up();
+        assert_eq!(
+            (e.cursor_row, e.cursor_col),
+            (0, 20),
+            "wrap {wrap}: and back up"
+        );
+    }
+}
+
+/// The carried column is forgotten as soon as the caret moves any other way.
+#[test]
+fn a_horizontal_move_ends_the_carried_column() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    let mut e = editor_with(&format!("{long}\nabc\n{long}\n"));
+    render_at(&mut e, 60, 10);
+    e.cursor_col = 20;
+    e.move_down();
+    assert_eq!(e.cursor_col, 3);
+    e.move_left();
+    e.move_down();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (2, 2),
+        "from column 2, not 20"
+    );
+}
+
+/// Page Up/Down on a buffer with no lines (a fresh untitled tab) must not
+/// index past the end.
+#[test]
+fn page_keys_on_an_empty_buffer_do_not_panic() {
+    let mut e = editor_with("");
+    e.lines.clear();
+    render_at(&mut e, 60, 10);
+    e.wrap_override = Some(false);
+    e.page_down_one_screen();
+    e.page_up_one_screen();
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
+}
+
+/// Moving away and back to the very same spot (or typing and erasing) does
+/// not resurrect the old carried column.
+#[test]
+fn returning_to_the_same_spot_forgets_the_carried_column() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    let mut e = editor_with(&format!("{long}\nabc\n{long}\n"));
+    e.wrap_override = Some(false);
+    render_at(&mut e, 60, 10);
+    e.cursor_col = 20;
+    e.move_down();
+    assert_eq!((e.cursor_row, e.cursor_col), (1, 3));
+    e.move_left();
+    e.move_right();
+    e.move_down();
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 3));
+}
+
+/// In wrap mode a landing inside a non-final screen row stays on that row,
+/// so repeated Up keeps moving instead of sticking.
+#[test]
+fn wrapped_up_is_not_stuck_after_landing_in_a_non_final_row() {
+    let mut e = editor_with("abcdefghi\nab abcdefghij\n");
+    e.wrap_override = Some(true);
+    render_at(&mut e, 40, 10);
+    let gutter = 40 - e.visible_text_width() as u16;
+    render_at(&mut e, gutter + 10, 10);
+    assert_eq!(e.visible_text_width(), 10);
+    e.cursor_col = 7;
+    e.move_down();
+    assert_eq!(e.cursor_row, 1);
+    assert!(e.cursor_col < 3, "stays on the first screen row of line 1");
+    e.move_up();
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 7));
+}
+
+#[test]
+fn wrapped_page_down_and_up_carry_the_column_while_wheel_scroll_clears_it() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    // Viewport height 4 text rows (height 6 with borders), width 40 so each
+    // line is one wrapped segment and Page Down steps 4 rows at a time.
+    let mut e = editor_with(&format!(
+        "{long}\na\na\n{long}\nab\na\na\na\n{long}\na\na\na\n"
+    ));
+    e.wrap_override = Some(true);
+    render_at(&mut e, 40, 6);
+    assert_eq!(e.page_size(), 4);
+    e.cursor_col = 15;
+
+    e.page_down_one_screen();
+    assert_eq!((e.cursor_row, e.cursor_col), (4, 2));
+    e.page_down_one_screen();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (8, 15),
+        "wrapped Page Down must keep the carried column across a short line"
+    );
+    e.page_up_one_screen();
+    assert_eq!((e.cursor_row, e.cursor_col), (7, 1));
+    e.page_up_one_screen();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (3, 15),
+        "wrapped Page Up must keep the carried column across a short line"
+    );
+
+    // Negative check: wheel scrolling drops the carried column.
+    let mut e2 = editor_with(&format!("{long}\na\n{long}\na\na\na\n"));
+    e2.wrap_override = Some(true);
+    render_at(&mut e2, 40, 6);
+    e2.cursor_col = 15;
+    e2.move_down();
+    assert_eq!((e2.cursor_row, e2.cursor_col), (1, 1));
+    e2.scroll_down(1);
+    e2.move_down();
+    assert_eq!(
+        (e2.cursor_row, e2.cursor_col),
+        (2, 1),
+        "wheel scroll must clear the carried column"
+    );
+}
+
+#[test]
+fn rendering_highlighted_rust_lines_avoids_per_line_heap_allocations() {
+    use ratatui::widgets::Widget;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sample.rs");
+    let mut text = String::new();
+    for i in 0..40 {
+        if i == 3 {
+            text.push_str("#[test]\n");
+        }
+        text.push_str(&format!(
+            "fn f{i}(x: u32) -> u32 {{ x + {i} }} // line {i}\n"
+        ));
+    }
+    std::fs::write(&path, &text).unwrap();
+    let mut ed = Editor::new();
+    ed.open(&path).unwrap();
+    let area = Rect::new(0, 0, 100, 30);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    // Warm up caches and scratch buffers once.
+    (&mut ed).render(area, &mut buf);
+
+    let ((), made) = crate::alloc_count::allocations_in(|| {
+        (&mut ed).render(area, &mut buf);
+    });
+    assert!(
+        made <= 5,
+        "steady-state editor redraw should not allocate per visible line, made {made}"
+    );
+    // Positive: the #[test] function on line 4 still gets its play glyph and
+    // line numbers stay right-aligned.
+    let sign_x = ed.last_inner.x;
+    assert_eq!(
+        buf[(sign_x, ed.last_inner.y + 4)].symbol(),
+        "\u{eb2c}",
+        "#[test] line must keep its gutter play glyph"
+    );
+    // Negative: non-test `fn` lines must not get a play glyph.
+    assert_eq!(
+        buf[(sign_x, ed.last_inner.y)].symbol(),
+        " ",
+        "non-test fn line must not get a play glyph"
+    );
+    let gutter: String = (0..ed.last_gutter_width)
+        .map(|dx| buf[(ed.last_inner.x + dx, ed.last_inner.y)].symbol())
+        .collect();
+    assert!(
+        gutter.ends_with("1 "),
+        "first line number must stay right-aligned with trailing space: {gutter:?}"
+    );
+}
+
+#[test]
+fn narrow_viewport_clips_gutter_and_wrapped_continuation_without_panicking() {
+    use ratatui::widgets::Widget;
+    let mut ed = editor_with("abcdefghijklmnop\nsecond\n");
+    ed.wrap_override = Some(true);
+    for width in 1..=6 {
+        let area = Rect::new(0, 0, width, 6);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        (&mut ed).render(area, &mut buf);
+    }
+    ed.sticky_lines = vec![0];
+    let area = Rect::new(0, 0, 3, 6);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    (&mut ed).render(area, &mut buf);
 }

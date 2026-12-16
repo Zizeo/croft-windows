@@ -135,6 +135,10 @@ impl App {
     /// the per-workspace session store. Called on structural changes and at
     /// quit; the default single-pane layout prunes the record instead.
     pub fn save_terminal_session(&mut self) {
+        // Never persist throwaway demo scratch paths into the session store.
+        if self.tour.is_some() {
+            return;
+        }
         let root = self.workspace_root().display().to_string();
         let triggers = self.triggers.clone();
         let panes = self
@@ -370,7 +374,8 @@ impl App {
     /// pane's dropdown would hang under the leftmost one. Falls back to the
     /// toolbar's top-right corner before the caret has been painted.
     pub(super) fn terminal_caret_origin(&self, pane: usize) -> (u16, u16) {
-        self.terminal_profile_buttons
+        self.panel_hits
+            .profile_buttons
             .get(pane)
             .filter(|c| c.width > 0)
             .map(|c| (c.x, c.y.saturating_add(1)))
@@ -828,19 +833,23 @@ impl App {
         self.terminals[idx].collapsed = false;
     }
 
-    /// Drop the rail's hit rects and its column. Both must go together: a
-    /// stale area would keep swallowing the wheel after the rail left screen.
-    pub(super) fn clear_terminal_rail(&mut self) {
-        self.terminal_rail_rects.clear();
-        self.terminal_rail_area = Rect::default();
+    /// Forget where every terminal pane was drawn, for a frame that does not
+    /// draw them (the panel hidden, or another of its views showing). A
+    /// pane's area must not outlive its cells, or `terminal_at_pos` would
+    /// match clicks meant for whatever now occupies them.
+    pub(super) fn hide_terminal_panes(&mut self) {
+        for t in self.terminals.iter_mut() {
+            t.last_area = Rect::default();
+            t.redacted_on_screen = 0;
+        }
     }
 
     /// Paint the maximize-mode rail: one row per terminal down the panel's
     /// right edge — the active one highlighted, the rest hover-lit — so the
     /// user can shuffle between maximized terminals. Records one hit rect
-    /// per row in `terminal_rail_rects`, index-aligned with `terminals`.
+    /// per row in `panel_hits.rail_rows`, index-aligned with `terminals`.
     pub(super) fn paint_terminal_rail(&mut self, frame: &mut ratatui::Frame, rail: Rect) {
-        self.terminal_rail_area = rail;
+        self.panel_hits.rail = rail;
         if rail.width == 0 || rail.height == 0 {
             return;
         }
@@ -876,7 +885,7 @@ impl App {
             // position in the vec keeps naming its terminal. `rect_contains`
             // rejects empty rects, so they can never phantom-match a click.
             if i < scroll || i >= scroll + rows {
-                self.terminal_rail_rects.push(Rect::default());
+                self.panel_hits.rail_rows.push(Rect::default());
                 continue;
             }
             let y = rail.y + (i - scroll) as u16;
@@ -931,7 +940,7 @@ impl App {
                     self.focus == Pane::Terminal,
                 );
             }
-            self.terminal_rail_rects.push(row);
+            self.panel_hits.rail_rows.push(row);
         }
     }
 
@@ -1299,6 +1308,15 @@ impl App {
         self.terminals.iter().map(|t| t.peek_pending_bytes()).sum()
     }
 
+    /// Monotonic wrapping sum of all PTY output bytes read across open
+    /// terminals, independent of `drain_terminals_dirty`.
+    pub(super) fn total_terminals_output_bytes(&self) -> u64 {
+        self.terminals
+            .iter()
+            .map(|t| t.total_output_bytes())
+            .fold(0u64, u64::wrapping_add)
+    }
+
     pub(super) fn terminal_at_pos(&self, col: u16, row: u16) -> Option<usize> {
         self.terminals
             .iter()
@@ -1638,35 +1656,44 @@ impl App {
             for f in t.drain_finished_commands() {
                 // Empty output included (#1488): see the scan loop below.
                 build_scans.push((t.uid(), f.cwd.clone(), f.cmd.clone(), f.output.clone()));
-                // Durable command history: every finished command with a
-                // known text is recorded (cwd, exit, duration, timestamp)
-                // for the Ctrl+Shift+R cross-session search.
-                if !f.cmd.trim().is_empty() {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    self.command_history
-                        .append(crate::command_history::HistoryEntry {
-                            // The durable history is on disk and cross-
-                            // session: a typed `export KEY=…` is masked
-                            // like any other persisted text (#360).
-                            cmd: crate::triggers::mask_text(f.cmd.trim(), &self.triggers, false),
-                            cwd: f
-                                .cwd
-                                .as_deref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default(),
-                            host: f.host.clone().unwrap_or_default(),
-                            exit: f.exit,
-                            dur_ms: f.dur.as_millis() as u64,
-                            ts,
-                        });
-                }
-                if let Some(p) = self.pending_debug_launch.as_ref()
-                    && finished_settles_pending(t.uid(), &f.cmd, p.pane, &p.command)
-                {
-                    settled_launch = Some(f.exit);
+                // Durable command history and debug-launch settlement require
+                // OSC 133 marks authenticated by this pane's per-spawn nonce,
+                // so untrusted program output cannot poison cross-session
+                // history, hijack autosuggestions, or forge build success.
+                if f.authenticated {
+                    let clean_cmd = crate::command_history::sanitize_history_command(&f.cmd);
+                    if !clean_cmd.is_empty() {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        // Use the completion-time cwd/host already verified against
+                        // the kernel at 133;D in the reader thread (so a later `cd`
+                        // before UI drain cannot misattribute earlier completions).
+                        let cwd = f
+                            .cwd
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        let host = f.host.clone().unwrap_or_default();
+                        self.command_history
+                            .append(crate::command_history::HistoryEntry {
+                                // The durable history is on disk and cross-
+                                // session: a typed `export KEY=…` is masked
+                                // like any other persisted text (#360).
+                                cmd: crate::triggers::mask_text(&clean_cmd, &self.triggers, false),
+                                cwd,
+                                host,
+                                exit: f.exit,
+                                dur_ms: f.dur.as_millis() as u64,
+                                ts,
+                            });
+                    }
+                    if let Some(p) = self.pending_debug_launch.as_ref()
+                        && finished_settles_pending(t.uid(), &f.cmd, p.pane, &p.command)
+                    {
+                        settled_launch = Some(f.exit);
+                    }
                 }
                 // The first command the pane finishes after the run was
                 // typed is the run's, as for a block's output capture.

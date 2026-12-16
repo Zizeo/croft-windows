@@ -135,10 +135,10 @@ impl App {
         // Withdraw everything published before, then publish afresh.
         let mut touched: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for (target, key) in std::mem::take(&mut self.sarif_published) {
-            if let Some(by_source) = self.lsp_diagnostics.get_mut(&target) {
+            if let Some(by_source) = self.lsp.diagnostics.get_mut(&target) {
                 by_source.remove(&key);
                 if by_source.is_empty() {
-                    self.lsp_diagnostics.remove(&target);
+                    self.lsp.diagnostics.remove(&target);
                 }
             }
             touched.insert(target);
@@ -214,7 +214,8 @@ impl App {
             }
         }
         for ((target, key), diags) in published {
-            self.lsp_diagnostics
+            self.lsp
+                .diagnostics
                 .entry(target.clone())
                 .or_default()
                 .insert(key.clone(), diags);
@@ -239,15 +240,20 @@ impl App {
         };
         if view.editing_query {
             match key.code {
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let mut q = view.query_text.clone();
-                    q.push(c);
-                    view.set_query(&q);
+                KeyCode::Left => view.move_query_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                }),
+                KeyCode::Right => view.move_query_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                }),
+                KeyCode::Home => view.move_query_caret(|_, _| 0),
+                KeyCode::End => {
+                    view.move_query_caret(|t, _| crate::widgets::line_edit::char_len(t))
                 }
-                KeyCode::Backspace => {
-                    let mut q = view.query_text.clone();
-                    q.pop();
-                    view.set_query(&q);
+                KeyCode::Delete => view.delete_query(key_walks_by_word(key)),
+                KeyCode::Backspace => view.backspace_query(key_walks_by_word(key)),
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    view.type_query_char(c);
                 }
                 KeyCode::Enter => view.editing_query = false,
                 KeyCode::Esc => {
@@ -386,17 +392,50 @@ impl App {
                     None => {}
                 }
             }
-            KeyCode::Char('d') => view.detail_tab = view.detail_tab.step(true),
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                if view.tab == Tab::Run {
+                    // Run tab displays invocation facts, not per-result details.
+                } else if !view.details_visible {
+                    self.status = String::from(
+                        "SARIF details hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
+                    );
+                } else {
+                    view.detail_tab = view.detail_tab.step(key.code == KeyCode::Char('d'));
+                }
+            }
             // Scroll the details pane half a page; the renderer clamps.
             KeyCode::Char(']') => {
-                view.detail_scroll += (view.rows_visible as usize / 2).max(1);
+                if view.tab == Tab::Run {
+                    // Run tab has no result details pane.
+                } else if !view.details_visible {
+                    self.status = String::from(
+                        "SARIF details hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
+                    );
+                } else {
+                    let h = if view.details_rows_visible > 0 {
+                        view.details_rows_visible
+                    } else {
+                        view.rows_visible
+                    };
+                    view.detail_scroll += (h as usize / 2).max(1);
+                }
             }
             KeyCode::Char('[') => {
-                view.detail_scroll = view
-                    .detail_scroll
-                    .saturating_sub((view.rows_visible as usize / 2).max(1));
+                if view.tab == Tab::Run {
+                    // Run tab has no result details pane.
+                } else if !view.details_visible {
+                    self.status = String::from(
+                        "SARIF details hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
+                    );
+                } else {
+                    let h = if view.details_rows_visible > 0 {
+                        view.details_rows_visible
+                    } else {
+                        view.rows_visible
+                    };
+                    view.detail_scroll = view.detail_scroll.saturating_sub((h as usize / 2).max(1));
+                }
             }
-            KeyCode::Char('D') => view.detail_tab = view.detail_tab.step(false),
             KeyCode::Char('n') | KeyCode::Char('N') => {
                 let forward = key.code == KeyCode::Char('n');
                 match view.step_nav(forward) {
@@ -408,7 +447,17 @@ impl App {
                 Some(target) => self.open_sarif_loc(&target),
                 None => self.status = String::from("This message has no location links"),
             },
-            KeyCode::Char(' ') => view.toggle_preview(),
+            KeyCode::Char(' ') => {
+                if view.tab == Tab::Run && !view.previewing {
+                    // Run tab has no selectable results to preview.
+                } else if !view.details_visible && !view.previewing {
+                    self.status = String::from(
+                        "SARIF preview hidden: enlarge the pane or hide the sidebar (Ctrl+B)",
+                    );
+                } else {
+                    view.toggle_preview();
+                }
+            }
             KeyCode::Enter => {
                 if view.selected_entry().is_some() {
                     self.open_selected_sarif_result();
@@ -573,18 +622,19 @@ impl App {
     }
 
     /// Open a finished SARIF source download read-only at its location,
-    /// or say why it failed.
-    pub(super) fn poll_sarif_download(&mut self) {
+    /// or say why it failed. Returns `true` when the download settled so the
+    /// frame loop redraws even without software cursor-blink ticks.
+    pub(super) fn poll_sarif_download(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
         let Some(rx) = self.sarif_download.as_ref() else {
-            return;
+            return false;
         };
         let done = match rx.try_recv() {
             Ok(done) => done,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
                 self.sarif_download = None;
-                return;
+                return true;
             }
         };
         self.sarif_download = None;
@@ -611,6 +661,7 @@ impl App {
             }
             Err(e) => self.status = format!("Could not download {}: {e}", done.uri),
         }
+        true
     }
 
     /// Where the selected SARIF result points, looked up in the workspace,
@@ -768,7 +819,6 @@ impl App {
     /// against the workspace root, else the log's folder), so this is cheap
     /// enough to run every tick.
     pub(super) fn sarif_targets(&self) -> Vec<(usize, usize, PathBuf, i64, i64)> {
-        let root = self.workspace_root().to_path_buf();
         let Some((tab, view)) = self
             .editor
             .editors
@@ -778,6 +828,7 @@ impl App {
         else {
             return Vec::new();
         };
+        let root = self.workspace_root().to_path_buf();
         let mut out = Vec::new();
         for (i, e) in view.entries.iter().enumerate() {
             if e.uri.is_empty() || e.line <= 0 {
@@ -1489,12 +1540,15 @@ impl App {
     /// Select, in an open SARIF viewer, the result on the cursor's line
     /// (#577), the way VS Code's panel follows the editor.
     pub fn sync_sarif_selection_to_cursor(&mut self) {
+        if self.editor.sarif.is_some()
+            || self.editor.path.is_none()
+            || !self.editor.editors.iter().any(|t| t.sarif.is_some())
+        {
+            return;
+        }
         let Some(path) = self.editor.path.clone() else {
             return;
         };
-        if self.editor.sarif.is_some() {
-            return;
-        }
         let line = self.editor.cursor_row as i64 + 1;
         let Some((tab, entry)) = self
             .sarif_targets()
@@ -1687,19 +1741,31 @@ impl App {
     /// ("step 2: user input"), in that file's tab and no other. Recomputed
     /// when the selection or the set of open files changes.
     pub fn sync_sarif_step_marks(&mut self) {
-        let root = self.workspace_root().to_path_buf();
-        let open = self.open_file_paths();
         let selected = self
             .editor
             .editors
             .iter()
             .find_map(|t| t.sarif.as_ref())
             .and_then(|v| v.selected_entry().map(|e| (e.log, e.run, e.result)));
-        let signature = (selected, open.clone());
-        if self.sarif_step_signature.as_ref() == Some(&signature) {
+        // Compared in place against the open tabs: the marks change only
+        // when the selection or the open files do, so a pass that finds
+        // neither changed builds nothing (#2062).
+        let unchanged =
+            self.sarif_step_signature
+                .as_ref()
+                .is_some_and(|(was_selected, was_open)| {
+                    *was_selected == selected
+                        && was_open
+                            .iter()
+                            .map(PathBuf::as_path)
+                            .eq(self.editor.iter_tabs().filter_map(|t| t.path.as_deref()))
+                });
+        if unchanged {
             return;
         }
-        self.sarif_step_signature = Some(signature);
+        let root = self.workspace_root().to_path_buf();
+        let open = self.open_file_paths();
+        self.sarif_step_signature = Some((selected, open.clone()));
         let learned = crate::sarif::resolve::saved_prefixes(self.workspace_root());
         let mut by_file: std::collections::HashMap<PathBuf, Vec<(usize, String)>> =
             std::collections::HashMap::new();

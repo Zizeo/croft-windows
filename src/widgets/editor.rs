@@ -19,6 +19,7 @@ pub use crate::sheet::SheetCellEdit;
 pub use crate::text_edit::TextSpanEdit;
 use crate::widgets::scrollbar;
 
+mod align;
 mod brackets;
 mod comments;
 mod diff_view;
@@ -61,6 +62,7 @@ pub use disk::SaveCleanup;
 pub use disk::SaveOutcome;
 pub use disk::decode_blob;
 pub use disk::is_permission_denied;
+pub use disk::read_text_for_listing;
 use disk::*;
 pub use gutter::GitMark;
 pub use gutter::LineBlame;
@@ -75,6 +77,7 @@ pub use language::language_scope_id;
 pub use language::normalize_rulers;
 use language::*;
 use line_commands::*;
+pub use multi_cursor::CaretMotion;
 use multi_cursor::*;
 pub(crate) use navigation::is_word_char;
 #[cfg(test)]
@@ -85,8 +88,8 @@ use on_enter::*;
 use render::*;
 pub use selection::EditorSelection;
 use selection::*;
-pub use tabs::Crumb;
 use tabs::*;
+pub use tabs::{Crumb, TabTitle, TabTitleInputs};
 pub use transforms::CaseTransform;
 #[cfg(test)]
 use transforms::*;
@@ -512,6 +515,22 @@ pub struct Editor {
     /// each line at this column and `move_right`/`move_left` keep the
     /// cursor visible.
     pub scroll_col: usize,
+    /// Whether the current horizontal scroll was set by the caret
+    /// (`ensure_cursor_col_visible`) rather than manual wheel/scrollbar input.
+    /// While true, the render's horizontal clamp recomputes the allowance
+    /// needed to keep the caret's end-of-line cell on screen for the current
+    /// viewport width; the wheel and the bar clear it so manual scrolling
+    /// stops at the text's extent.
+    pub(super) caret_scroll_allowed: bool,
+    /// The column Up/Down are carrying across lines too short to hold it
+    /// (Vim's `curswant`): `(row, col, goal)` as the last vertical move left
+    /// the caret. It counts only while the caret is still on that `(row,
+    /// col)`; anything that moved it since starts the goal afresh.
+    pub(super) vertical_goal: Option<(usize, usize, usize)>,
+    /// Per-caret vertical goals for multi-cursor vertical moves, parallel to
+    /// `caret_selections()`, so one caret crossing a short line never leaks
+    /// its carried column to another caret.
+    pub(super) multi_vertical_goals: Vec<Option<(usize, usize, usize)>>,
     /// Cursor column as a CHARACTER index (not bytes), for the current line.
     pub cursor_row: usize,
     pub cursor_col: usize,
@@ -594,6 +613,10 @@ pub struct Editor {
     /// Cursor position at the last undo-push, i.e. where the last edit
     /// began (pre-edit coordinates) — the mirror's edit locator.
     pub last_edit_origin: (usize, usize),
+    /// Normalised non-empty selection at the last undo-push (#1077), so
+    /// [`Self::mirror_linked_edit`] can reject selection replacements that
+    /// crossed outside a linked range.
+    last_edit_selection: Option<((usize, usize), (usize, usize))>,
     /// Expand/Shrink Selection stacks (#254): one per cursor (primary
     /// first, then `carets` in order), each recording the selections the
     /// gesture stepped through so shrink retraces exactly. Valid only
@@ -907,6 +930,20 @@ pub struct Editor {
     /// the buffer after each edit. `semantic_path` records which file the
     /// batch is for, so a stale batch is ignored after a tab switch.
     semantic_data: Vec<u32>,
+    /// The lines the overlay was decoded against. An edit carries the overlay
+    /// through the change like the syntax spans (`carry_highlights`), never
+    /// re-decodes the old batch against the new text: its positions are the
+    /// old text's, and until the server answers (a big file can take long, or
+    /// never) they would colour the wrong characters.
+    semantic_base: PackedLines,
+    semantic_carry_brackets: BracketColors,
+    /// The batch was decoded during a launch's first frame, which does not
+    /// get the copy of the text that carrying needs: `Some(edit_seq)` it was
+    /// decoded at, until [`Self::settle_semantic_carry`] builds it.
+    semantic_carry_pending: Option<u64>,
+    /// No edit has moved the overlay since it was decoded, so the raw batch
+    /// still fits the text and a theme switch can decode it again.
+    semantic_exact: bool,
     semantic_legend: Option<std::sync::Arc<Vec<String>>>,
     semantic_path: Option<PathBuf>,
     /// Whether the retained batch covers the WHOLE document (a
@@ -1178,6 +1215,9 @@ impl Editor {
             scroll_sub: 0,
             wrap_total_cache: Vec::new(),
             scroll_col: 0,
+            caret_scroll_allowed: false,
+            vertical_goal: None,
+            multi_vertical_goals: Vec::new(),
             cursor_row: 0,
             cursor_col: 0,
             focused: false,
@@ -1203,6 +1243,7 @@ impl Editor {
             linked_rows: Vec::new(),
             linked_seq: 0,
             last_edit_origin: (0, 0),
+            last_edit_selection: None,
             select_expand: None,
             last_typed: None,
             auto_indent: None,
@@ -1272,6 +1313,10 @@ impl Editor {
             highlight_generation: 0,
             semantic_overlay: Vec::new(),
             semantic_data: Vec::new(),
+            semantic_base: PackedLines::default(),
+            semantic_carry_brackets: Vec::new(),
+            semantic_carry_pending: None,
+            semantic_exact: false,
             semantic_legend: None,
             semantic_path: None,
             semantic_is_full: false,

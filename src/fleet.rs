@@ -742,6 +742,7 @@ mod tests {
         assert_eq!(r.exit, None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_command_printing_more_than_a_pipe_buffer_completes() {
         let mut cmd = std::process::Command::new("sh");

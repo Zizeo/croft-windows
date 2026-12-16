@@ -164,7 +164,7 @@ fn a_tab_strip_binding_opens_the_clicked_tab_in_a_new_window() {
         let f = tmp.path().join("a.py");
         std::fs::write(&f, "a\n").unwrap();
         app.editor.open_pinned(&f).unwrap();
-        app.is_remote = true;
+        app.session.is_remote = true;
         app.keymap = crate::keymap::Keymap::from_json(&format!(
             r#"[{{"key": "middle_click", "command": "{command}", "when": "tab_strip"}}]"#
         ));
@@ -1529,7 +1529,7 @@ fn clicking_the_output_tab_switches_the_panel_view() {
     let backend = ratatui::backend::TestBackend::new(140, 50);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let r = app.output_tab_rect;
+    let r = app.panel_hits.output_tab;
     assert!(r.width > 0, "the OUTPUT tab must have a hit rect");
     left_click(&mut app, r.x, r.y);
     assert_eq!(
@@ -1712,7 +1712,7 @@ fn one_tab_speaks_for_a_file_to_the_language_server() {
     let mut seen = Vec::new();
     for _ in 0..3 {
         app.sync_lsp();
-        seen.push(app.lsp_last_seen.get(&path).copied());
+        seen.push(app.lsp.last_seen.get(&path).copied());
     }
     let active = Some(app.editor.edit_seq);
     assert_eq!(seen, vec![active, active, active], "no tick resends");
@@ -1827,11 +1827,16 @@ fn a_rename_keeps_the_unsaved_edits_of_a_file_open_in_the_other_split_group() {
     assert_eq!(app.editor.path.as_deref(), Some(main_py.as_path()));
     let seq = app.editor_layout.inactive_groups().next().unwrap().edit_seq;
     assert_eq!(
-        app.lsp_last_seen.get(&store),
+        app.lsp.last_seen.get(&store),
         Some(&seq),
         "the other group's file stays open on the server"
     );
-    let held = app.lsp.as_ref().unwrap().synced_text_for_test(&store);
+    let held = app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .synced_text_for_test(&store);
     assert_eq!(
         held.as_deref(),
         Some(unsaved.as_str()),
@@ -2559,6 +2564,50 @@ fn status_bar_go_to_line_drops_the_selection_it_leaves_behind() {
         app.editor.lines[7].contains('x'),
         "the typing lands on line 8"
     );
+}
+
+/// Go to Line takes `line:column` too, the column as the status bar counts
+/// it, tabs included; a bare line leaves the caret's column alone.
+#[test]
+fn go_to_line_accepts_a_column() {
+    let tmp = tempfile::tempdir().unwrap();
+    let long = "x".repeat(300);
+    let body = format!("short\n{long}\n\tabc\n");
+    let mut app = app_with_open_file(tmp.path(), "a.txt", &body);
+    let go = |app: &mut App, v: &str| {
+        app.open_go_to_line_prompt();
+        app.input_prompt.as_mut().unwrap().value = v.to_string();
+        app.submit_input_prompt();
+    };
+    app.editor.cursor_row = 2;
+    app.editor.cursor_col = 2;
+    app.open_go_to_line_prompt();
+    assert_eq!(
+        app.input_prompt.as_ref().unwrap().value,
+        "3:6",
+        "the prompt opens on the caret's line and status-bar column"
+    );
+    app.submit_input_prompt();
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (2, 2));
+    go(&mut app, "2:250");
+    assert_eq!(app.editor.cursor_row, 1);
+    assert_eq!(app.editor.cursor_col, 249);
+    assert_eq!(app.editor.cursor_visual_col(), 250);
+    assert_eq!(app.status, "Line 2, column 250");
+    go(&mut app, "1:99");
+    assert_eq!(app.editor.cursor_col, 5, "past the end lands at the end");
+    go(&mut app, "2:0");
+    assert_eq!(app.editor.cursor_col, 0, "column 0 counts as 1");
+    go(&mut app, "3:6");
+    assert_eq!(app.editor.cursor_row, 2);
+    assert_eq!(app.editor.cursor_visual_col(), 6);
+    assert_eq!(app.editor.cursor_col, 2, "column 6 is after the tab and a");
+    app.editor.cursor_col = 3;
+    go(&mut app, "1");
+    assert_eq!(app.editor.cursor_row, 0);
+    assert_eq!(app.editor.cursor_col, 3, "a bare line keeps the column");
+    go(&mut app, "2:x");
+    assert!(app.status.starts_with("Not a line number"));
 }
 
 /// A wheel burst over a PDF in a background split steps one page, as it does

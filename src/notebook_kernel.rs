@@ -1185,6 +1185,23 @@ class KernelManager:
         }
 "#;
 
+    fn working_python() -> Option<&'static str> {
+        static FOUND: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+        *FOUND.get_or_init(|| {
+            let candidates: &[&str] = if cfg!(windows) {
+                &["python3", "python"]
+            } else {
+                &["python3"]
+            };
+            candidates.iter().copied().find(|cmd| {
+                std::process::Command::new(cmd)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            })
+        })
+    }
+
     fn bridge_run(
         kernel: &str,
         requests: &[&str],
@@ -1200,7 +1217,7 @@ class KernelManager:
             std::fs::write(pkg.join("kernelspec.py"), FAKE_KERNELSPEC).unwrap();
         }
         let touched = tmp.path().join("touched.json");
-        let mut cmd = std::process::Command::new("python3");
+        let mut cmd = std::process::Command::new(working_python().expect("python available"));
         cmd.arg("-c")
             .arg(BRIDGE)
             .arg(kernel)
@@ -1254,7 +1271,7 @@ class KernelManager:
 
     #[test]
     fn one_thread_owns_the_kernel_sockets_across_a_restart() {
-        if !crate::lsp::manager::is_on_path("python3") {
+        if working_python().is_none() {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
@@ -1283,7 +1300,7 @@ class KernelManager:
 
     #[test]
     fn a_failed_restart_still_settles_the_cells_it_lost() {
-        if !crate::lsp::manager::is_on_path("python3") {
+        if working_python().is_none() {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
@@ -1312,7 +1329,7 @@ class KernelManager:
     /// and nothing is settled as failed.
     #[test]
     fn cells_without_a_restart_finish_ok() {
-        if !crate::lsp::manager::is_on_path("python3") {
+        if working_python().is_none() {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
@@ -1366,7 +1383,7 @@ class KernelManager:
     /// as an update of that output, from its own cell or a later one.
     #[test]
     fn the_bridge_turns_display_updates_into_replacements() {
-        if !crate::lsp::manager::is_on_path("python3") {
+        if working_python().is_none() {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
@@ -1407,7 +1424,7 @@ class KernelManager:
     /// cell has since cleared, changes nothing.
     #[test]
     fn an_unknown_or_cleared_display_is_not_updated() {
-        if !crate::lsp::manager::is_on_path("python3") {
+        if working_python().is_none() {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
@@ -1564,7 +1581,7 @@ class KernelManager:
     /// for its displays, while other runs' displays still update.
     #[test]
     fn the_bridge_drops_displays_of_forgotten_runs() {
-        if !crate::lsp::manager::is_on_path("python3") {
+        if working_python().is_none() {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
@@ -1585,7 +1602,7 @@ class KernelManager:
     /// and an Interrupt or Restart queued after them is held back.
     #[test]
     fn queued_requests_do_not_each_wait_on_a_silent_kernel() {
-        if !crate::lsp::manager::is_on_path("python3") {
+        if working_python().is_none() {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
@@ -1623,7 +1640,7 @@ class KernelManager:
 
     #[test]
     fn a_kernel_this_machine_lacks_is_reported_with_the_installed_ones() {
-        if !crate::lsp::manager::is_on_path("python3") {
+        if working_python().is_none() {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
@@ -1647,7 +1664,7 @@ class KernelManager:
     /// question, as before.
     #[test]
     fn an_installed_kernel_starts_without_asking() {
-        if !crate::lsp::manager::is_on_path("python3") {
+        if working_python().is_none() {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
@@ -1670,7 +1687,7 @@ class KernelManager:
 
     #[test]
     fn the_bridge_lists_the_installed_kernels() {
-        if !crate::lsp::manager::is_on_path("python3") {
+        if working_python().is_none() {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }

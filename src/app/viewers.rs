@@ -435,7 +435,7 @@ impl App {
     /// moved anything.
     pub fn sync_markdown_scroll(&mut self) -> bool {
         let active = &*self.editor;
-        let Some(path) = active.path.clone() else {
+        let Some(path) = active.path.as_deref() else {
             self.md_scroll_synced = None;
             return false;
         };
@@ -447,10 +447,15 @@ impl App {
             },
             None => (false, active.scroll),
         };
-        let key = (path.clone(), leads_preview, line);
-        if self.md_scroll_synced.as_ref() == Some(&key) {
+        // Compared in place: a pass where neither pane moved copies nothing.
+        if self
+            .md_scroll_synced
+            .as_ref()
+            .is_some_and(|(p, l, n)| p == path && *l == leads_preview && *n == line)
+        {
             return false;
         }
+        let path = path.to_path_buf();
         let mut moved = false;
         for group in self.editor_layout.inactive_groups_mut() {
             let idx = group.active_index();
@@ -472,7 +477,7 @@ impl App {
                 _ => {}
             }
         }
-        self.md_scroll_synced = Some(key);
+        self.md_scroll_synced = Some((path, leads_preview, line));
         moved
     }
 
@@ -485,6 +490,21 @@ impl App {
     /// again. The preview's buffer is never touched, so it stays clean.
     /// Returns true when a preview was rebuilt.
     pub fn sync_markdown_side_previews(&mut self) -> bool {
+        // Most passes have no such preview in front of any pane: nothing to
+        // pair, and no list of the front tabs to build.
+        let side_preview = |ed: &crate::widgets::editor::Editor| {
+            ed.markdown_preview
+                .as_ref()
+                .is_some_and(|md| !md.notebook && md.doc_path.is_none())
+        };
+        if !self.editor_layout.all_groups(&self.editor).any(|group| {
+            group
+                .editors
+                .get(group.active_index())
+                .is_some_and(side_preview)
+        }) {
+            return false;
+        }
         let mut tabs: Vec<&mut crate::widgets::editor::Editor> = self
             .editor_layout
             .all_groups_mut(&mut self.editor)
@@ -648,7 +668,13 @@ impl App {
         // What the tab in front says once its work lands: a page that would
         // not render, or a file the PDF viewer turned away to the hex viewer.
         // Its open said "Opened …" long before (#2829 review).
-        let said = self.editor.status.clone();
+        // Only the tab's own PDF work writes its status, so a tab with none
+        // running keeps what it said and it is not copied.
+        let said = self
+            .editor
+            .pdf_jobs
+            .busy()
+            .then(|| self.editor.status.clone());
         // Whether a rebuild on disk finished rendering, said or not.
         let mut rebuilt = false;
         for (g, group) in self
@@ -669,7 +695,7 @@ impl App {
                 }
             }
         }
-        if self.editor.status != said {
+        if said.is_some_and(|said| self.editor.status != said) {
             self.status = self.editor.status.clone();
             changed = true;
         }
@@ -721,15 +747,12 @@ impl App {
         changed
     }
 
-    /// Follow a PDF link: an external URL opens in the browser, an internal
-    /// target flips to its page.
+    /// Follow a PDF link: an external URL opens in the browser (via the drop
+    /// relay on a remote session), an internal target flips to its page.
     pub(super) fn follow_pdf_link(&mut self, target: crate::pdf::LinkTarget) {
         match target {
             crate::pdf::LinkTarget::Url(url) => {
-                self.status = match open_url(&url) {
-                    Ok(()) => format!("Opened {url}"),
-                    Err(e) => format!("Could not open {url}: {e}"),
-                };
+                self.open_web_url(&url, WebOpenOpts::default());
             }
             crate::pdf::LinkTarget::Page(page) => self.jump_pdf_page(page),
         }
@@ -1051,9 +1074,37 @@ impl App {
         }
     }
 
-    /// Extract the selected member into the session scratch dir and open
-    /// the extracted FILE through the standard dispatch, so text, images,
-    /// PDFs, sheets, and binaries all render with their real viewers.
+    /// Per-archive scratch extraction folder: keyed by the archive's canonical
+    /// path, size and mtime under the process temp dir, with the archive's
+    /// file name as the leaf directory so two archives containing the same
+    /// member path (e.g. `pkg-1.0.whl` vs `pkg-1.1.whl`) never collide on disk
+    /// and tab disambiguation naturally names the source archive (#1063).
+    pub(super) fn archive_extract_dir(archive_path: &Path) -> std::io::Result<PathBuf> {
+        use std::hash::{Hash, Hasher};
+        let canonical =
+            std::fs::canonicalize(archive_path).unwrap_or_else(|_| archive_path.to_path_buf());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        canonical.hash(&mut h);
+        if let Ok(meta) = std::fs::metadata(&canonical) {
+            meta.len().hash(&mut h);
+            if let Ok(modified) = meta.modified() {
+                modified.hash(&mut h);
+            }
+        }
+        let archive_name = archive_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains(['/', '\\']))
+            .unwrap_or("archive");
+        Ok(crate::paths::archive_scratch_dir()?
+            .join(format!("{:016x}", h.finish()))
+            .join(archive_name))
+    }
+
+    /// Extract the selected member into a per-archive scratch dir and open
+    /// the extracted FILE read-only through the standard dispatch, so text,
+    /// images, PDFs, sheets, and binaries all render with their real viewers
+    /// and members from different archives never overwrite each other (#1063).
     pub(super) fn open_selected_archive_member(&mut self) {
         let Some((path, kind, member, dir)) = self.editor.archive.as_ref().and_then(|v| {
             let e = v.entries.get(v.selected)?;
@@ -1065,15 +1116,38 @@ impl App {
             self.status = String::from("Directories only group members; open a file");
             return;
         }
-        // Session-unique (#198 review): a shared path let another croft
-        // instance overwrite a member between extraction and open.
-        let dest = std::env::temp_dir().join(format!("croft-archive-{}", std::process::id()));
+        let dest = match Self::archive_extract_dir(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.status = format!("Member open failed: {e}");
+                return;
+            }
+        };
+        let archive_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
         match crate::archive::extract_member(&path, kind, &member, &dest) {
             Ok(extracted) => {
+                // Extracted copies live in temp scratch rather than the
+                // archive itself: mark them read-only and owner-only so
+                // accidental saves cannot silently write to a temp file and
+                // other local users cannot read them.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &extracted,
+                        std::fs::Permissions::from_mode(0o400),
+                    );
+                }
                 if let Err(e) = self.open_at(&extracted, 0, 0) {
                     self.status = format!("Member open failed: {e}");
                 } else {
-                    self.status = format!("Opened {member} (extracted copy)");
+                    // Pin the extracted member so opening a member from a
+                    // second archive keeps both versions open side by side.
+                    self.editor.pin_active();
+                    self.status = format!("Opened {member} from {archive_name} (read-only copy)");
                 }
             }
             Err(e) => self.status = format!("Member open failed: {e}"),

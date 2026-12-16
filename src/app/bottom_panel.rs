@@ -18,10 +18,6 @@ pub(super) enum PortToastAction {
 /// How long the port-detection toast lingers before auto-dismissing.
 pub(super) const PORT_TOAST_TTL: Duration = Duration::from_secs(12);
 
-/// How often the socket-table poll runs (the output scrape is continuous;
-/// this is the backstop for servers that announce nothing).
-pub(super) const PORT_POLL_INTERVAL: Duration = Duration::from_secs(3);
-
 /// What activating a PORTS row (Enter / double-click) should do, computed from
 /// the entry and whether this is a remote (relay-active) session. Pure so it's
 /// testable without spawning a browser or standing up a relay.
@@ -100,7 +96,7 @@ impl App {
             if !current.insert(path.clone()) {
                 continue;
             }
-            if self.lsp.as_ref().is_some_and(|lsp| {
+            if self.lsp.manager.as_ref().is_some_and(|lsp| {
                 lsp.document_reported_by(path, crate::markdown_lint::SUPERSEDED_BY)
             }) {
                 superseded.push(path.clone());
@@ -126,11 +122,11 @@ impl App {
         }
         for (path, lines, seq) in to_lint {
             let diags = crate::markdown_lint::lint(&lines.join("\n"));
-            let by_server = self.lsp_diagnostics.entry(path.clone()).or_default();
+            let by_server = self.lsp.diagnostics.entry(path.clone()).or_default();
             if diags.is_empty() {
                 changed |= by_server.remove("Markdown Lint").is_some();
                 if by_server.is_empty() {
-                    self.lsp_diagnostics.remove(&path);
+                    self.lsp.diagnostics.remove(&path);
                 }
             } else if by_server.get("Markdown Lint") != Some(&diags) {
                 // Only a different set is a change: storing the same
@@ -150,10 +146,10 @@ impl App {
             .collect();
         for p in closed {
             self.markdown_lint_last_seen.remove(&p);
-            if let Some(by_server) = self.lsp_diagnostics.get_mut(&p) {
+            if let Some(by_server) = self.lsp.diagnostics.get_mut(&p) {
                 changed |= by_server.remove("Markdown Lint").is_some();
                 if by_server.is_empty() {
-                    self.lsp_diagnostics.remove(&p);
+                    self.lsp.diagnostics.remove(&p);
                 }
             }
         }
@@ -173,14 +169,14 @@ impl App {
         if self.markdown_lint_last_seen.remove(path).is_none() {
             return false;
         }
-        let Some(by_server) = self.lsp_diagnostics.get_mut(path) else {
+        let Some(by_server) = self.lsp.diagnostics.get_mut(path) else {
             return false;
         };
         if by_server.remove("Markdown Lint").is_none() {
             return false;
         }
         if by_server.is_empty() {
-            self.lsp_diagnostics.remove(path);
+            self.lsp.diagnostics.remove(path);
         }
         self.show_merged_diagnostics(path);
         true
@@ -201,7 +197,8 @@ impl App {
     /// the editor. Servers are layered, not merged across (each owns its own
     /// findings), so this is a simple concatenation of every server's set.
     pub(super) fn merged_diagnostics(&self, path: &Path) -> Vec<crate::lsp::manager::Diagnostic> {
-        self.lsp_diagnostics
+        self.lsp
+            .diagnostics
             .get(path)
             .map(|by_server| {
                 diagnostics_by_source(by_server)
@@ -387,6 +384,57 @@ impl App {
     /// and starts being the foreground one. The exact number matters less
     /// than having one: the setting overrides it either way.
     pub(super) const PROJECT_CHECK_AUTO_MAX_FILES: usize = 100_000;
+
+    /// The longest a whole-project checker may run: longer than any check
+    /// croft has been asked to wait for, so only a checker that hangs is
+    /// stopped by it, instead of holding the one check slot for good.
+    const PROJECT_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    /// The most of each output stream a whole-project checker may write: a
+    /// checker past it is stopped and the check refused, never read in part.
+    const PROJECT_CHECK_OUTPUT_CAP: usize = 64 << 20;
+
+    /// Run one whole-project checker, in a session of its own so a stop
+    /// takes what it started (npx's node, tsc's workers) with it. `None` once
+    /// `unwanted` is set: the check was let go of, and its checker killed
+    /// (#2903).
+    pub(super) fn run_project_checker(
+        cmd: &mut std::process::Command,
+        unwanted: &std::sync::atomic::AtomicBool,
+    ) -> Option<std::io::Result<std::process::Output>> {
+        use crate::proc::{Apart, Bounded, Keep, RunError};
+        let ran = Bounded {
+            stdout: Keep::All {
+                cap: Self::PROJECT_CHECK_OUTPUT_CAP,
+            },
+            stderr: Keep::All {
+                cap: Self::PROJECT_CHECK_OUTPUT_CAP,
+            },
+            apart: Apart::Session,
+            limit: Self::PROJECT_CHECK_LIMIT,
+            retry_busy: false,
+        }
+        .run_unless(cmd, unwanted)?;
+        Some(match ran {
+            Ok(ran) => Ok(std::process::Output {
+                status: ran.status,
+                stdout: ran.stdout.into_bytes(),
+                stderr: ran.stderr.into_bytes(),
+            }),
+            Err(RunError::Spawn(e) | RunError::Wait(e) | RunError::Pipe(e)) => Err(e),
+            Err(RunError::TimedOut) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "it ran longer than {} minutes and was stopped",
+                    Self::PROJECT_CHECK_LIMIT.as_secs() / 60
+                ),
+            )),
+            Err(RunError::TooLong { cap, .. }) => Err(std::io::Error::other(format!(
+                "its output passed {} MiB",
+                cap >> 20
+            ))),
+        })
+    }
 
     /// Whether `root` holds more than `limit` files worth counting (#256).
     ///
@@ -750,6 +798,25 @@ impl App {
         };
     }
 
+    /// A workspace switch's part for PROBLEMS' build side. Build
+    /// diagnostics describe the old workspace's files: a re-root that kept
+    /// them showed the previous project's errors forever. A whole-project
+    /// check still running was asked of the old workspace: it is let go,
+    /// which stops its checker, so its rows never land in the new one and a
+    /// check of the new one can start at once without the old compile
+    /// running beside it (#2903). Both stores PROBLEMS is built from are
+    /// empty then (the language servers' rebind emptied theirs), so the
+    /// list and its badge follow at once, as after Restart Language
+    /// Servers, instead of keeping the old workspace's rows until a new
+    /// server reports (#2896).
+    pub(super) fn forget_build_problems(&mut self) {
+        self.build_diagnostics.clear();
+        self.build_diag_files_by_pane.clear();
+        self.project_check = None;
+        self.rebuild_problems();
+        self.refresh_problems_badge();
+    }
+
     pub(super) fn clear_build_diagnostics(&mut self) {
         let n: usize = self.build_diagnostics.values().map(Vec::len).sum();
         self.build_diagnostics.clear();
@@ -768,7 +835,8 @@ impl App {
     pub(super) fn rebuild_problems(&mut self) -> bool {
         use crate::widgets::problems::{ProblemGroup, ProblemItem, ProblemRelated};
         let mut paths: Vec<&PathBuf> = self
-            .lsp_diagnostics
+            .lsp
+            .diagnostics
             .keys()
             .chain(self.build_diagnostics.keys())
             .collect();
@@ -789,7 +857,7 @@ impl App {
                 continue;
             }
             let mut items: Vec<ProblemItem> = Vec::new();
-            if let Some(by_server) = self.lsp_diagnostics.get(path) {
+            if let Some(by_server) = self.lsp.diagnostics.get(path) {
                 // Hints (unused names, unreachable code) stay in the editor
                 // and its hover, out of the list and its count, as in VS
                 // Code (#1522).
@@ -862,7 +930,7 @@ impl App {
         // Collect first so the immutable borrow of `lsp` ends before the store
         // and the editors are mutated below.
         let mut updates = Vec::new();
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
             while let Some(u) = lsp.drain_diagnostics() {
                 updates.push(u);
             }
@@ -891,27 +959,32 @@ impl App {
                 continue;
             }
             touched.insert(u.path.clone());
-            store_diagnostics_update(&mut self.lsp_diagnostics, u);
+            store_diagnostics_update(&mut self.lsp.diagnostics, u);
         }
         // The active editor re-decodes when its file was touched this tick OR
         // when it now shows a file whose stored diagnostics it hasn't applied
         // yet (a tab switch: diagnostics are pushed, never re-requested).
-        if let Some(path) = self.editor.path.clone() {
-            let stale = self.editor.diagnostics_path() != Some(path.as_path());
-            if stale || touched.contains(&path) {
-                let merged = self.merged_diagnostics(&path);
-                self.editor.apply_diagnostics(path, merged);
-                changed = true;
-            }
+        // Judged in place: a path is copied only for an editor that is due
+        // (#2062), so a pass with nothing new copies none.
+        let due = |path: &Path, shown: Option<&Path>| shown != Some(path) || touched.contains(path);
+        if let Some(path) = self
+            .editor
+            .path
+            .as_deref()
+            .filter(|p| due(p, self.editor.diagnostics_path()))
+            .map(Path::to_path_buf)
+        {
+            let merged = self.merged_diagnostics(&path);
+            self.editor.apply_diagnostics(path, merged);
+            changed = true;
         }
         // Same for every inactive group, computed without overlapping borrows.
         let mut split_targets: Vec<PathBuf> = self
             .editor_layout
-            .inactive_groups_mut()
+            .inactive_groups()
             .filter_map(|s| {
-                let p = s.path.clone()?;
-                let stale = s.diagnostics_path() != Some(p.as_path());
-                (stale || touched.contains(&p)).then_some(p)
+                let p = s.path.as_deref()?;
+                due(p, s.diagnostics_path()).then(|| p.to_path_buf())
             })
             .collect();
         split_targets.dedup();
@@ -975,18 +1048,12 @@ impl App {
     /// non-zero problem count rides the PROBLEMS label as a badge.
     pub(super) fn paint_panel_tabs(&mut self, frame: &mut ratatui::Frame, strip: Rect) {
         use ratatui::widgets::Block;
-        // Every target on this row is cleared before anything can return: a
-        // row that is not painted must not keep the last frame's, whose cells
-        // now belong to whatever is drawn there (the status bar, in a one-row
-        // window).
-        self.problems_tab_rect = Rect::default();
-        self.output_tab_rect = Rect::default();
-        self.ports_tab_rect = Rect::default();
-        self.captures_tab_rect = Rect::default();
-        self.terminal_tab_rect = Rect::default();
+        // The row's tabs and buttons start the frame with no area (the frame
+        // resets `panel_hits` before drawing the panel), and the badge's cell
+        // is cleared here before anything can return: a row that is not
+        // painted must not keep the last frame's, whose cells now belong to
+        // whatever is drawn there (the status bar, in a one-row window).
         self.problems_badge_cell = None;
-        self.panel_maximize_button = Rect::default();
-        self.terminal_focus_button = Rect::default();
         // The labels go through `set_stringn`, which indexes the buffer
         // directly, so a strip with no row inside the frame paints nothing.
         let strip = strip.intersection(frame.area());
@@ -1047,33 +1114,42 @@ impl App {
         // on the terminal's first text column below it. The tab still starts
         // a column in: the panel's edge column belongs to the splitter.
         let flush_first = tones.is_some();
-        let tabs = BottomPanelTab::ALL.map(|tab| {
-            let pad = if flush_first && tab == BottomPanelTab::ALL[0] {
-                ""
-            } else {
-                " "
-            };
-            (tab, format!("{pad}{} ", crate::i18n::tr(tab.label())))
-        });
-
-        // Lay each tab out left to right, recording its hit rect (which, for
-        // PROBLEMS, spans the label and the pill together).
-        let mut placed: Vec<(BottomPanelTab, String, Rect, u16)> = Vec::with_capacity(tabs.len());
+        let buf = frame.buffer_mut();
         let mut x = strip.x + 1;
-        for (tab, label) in tabs {
+        let mut last_right = strip.x;
+        let mut count_digits = [0u8; 20];
+        let count_str = {
+            let mut i = count_digits.len();
+            let mut v = count;
+            loop {
+                i -= 1;
+                count_digits[i] = b'0' + (v % 10) as u8;
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            // SAFETY: count_digits[i..] contains only ASCII '0'..='9'.
+            unsafe { std::str::from_utf8_unchecked(&count_digits[i..]) }
+        };
+        for tab in BottomPanelTab::ALL {
             if x >= right {
                 break;
             }
+            let text = crate::i18n::tr(tab.label());
+            let leading = u16::from(!(flush_first && tab == BottomPanelTab::ALL[0]));
+            let text_w = unicode_width::UnicodeWidthStr::width(text.as_ref()) as u16;
+            let label_w = leading + text_w + 1;
             let badge_w = if tab == BottomPanelTab::Problems && count > 0 {
                 if images {
                     crate::iterm2_inline::count_badge_cells_w(count)
                 } else {
-                    format!("{count}").chars().count() as u16 + 2
+                    count_str.len() as u16 + 2
                 }
             } else {
                 0
             };
-            let w = unicode_width::UnicodeWidthStr::width(label.as_str()) as u16 + badge_w;
+            let w = label_w + badge_w;
             let rect = Rect {
                 x,
                 y: strip.y,
@@ -1081,19 +1157,13 @@ impl App {
                 height: 1,
             };
             match tab {
-                BottomPanelTab::Problems => self.problems_tab_rect = rect,
-                BottomPanelTab::Output => self.output_tab_rect = rect,
-                BottomPanelTab::Ports => self.ports_tab_rect = rect,
-                BottomPanelTab::Captures => self.captures_tab_rect = rect,
-                BottomPanelTab::Terminal => self.terminal_tab_rect = rect,
+                BottomPanelTab::Problems => self.panel_hits.problems_tab = rect,
+                BottomPanelTab::Output => self.panel_hits.output_tab = rect,
+                BottomPanelTab::Ports => self.panel_hits.ports_tab = rect,
+                BottomPanelTab::Captures => self.panel_hits.captures_tab = rect,
+                BottomPanelTab::Terminal => self.panel_hits.terminal_tab = rect,
             }
-            placed.push((tab, label, rect, badge_w));
-            x = x.saturating_add(w + 1);
-        }
-
-        let buf = frame.buffer_mut();
-        for (tab, label, rect, badge_w) in &placed {
-            let is_active = *tab == active;
+            let is_active = tab == active;
             // Active tab: brand fg + bold (and underlined below). Hover brightens
             // an inactive tab; the rest stay dim.
             let style = if is_active {
@@ -1101,42 +1171,46 @@ impl App {
                     .fg(active_fg)
                     .bg(strip_bg)
                     .add_modifier(active_mods)
-            } else if crate::widgets::hover::row_hover_bg(*rect, pointer, self.theme).is_some() {
+            } else if crate::widgets::hover::row_hover_bg(rect, pointer, self.theme).is_some() {
                 Style::default().fg(hover_fg).bg(strip_bg)
             } else {
                 Style::default().fg(inactive_fg).bg(strip_bg)
             };
-            if rect.x < right {
-                buf.set_stringn(
-                    rect.x,
-                    rect.y,
-                    label,
-                    right.saturating_sub(rect.x) as usize,
-                    style,
-                );
+            let mut px = rect.x;
+            if leading > 0 && px < right {
+                let (nx, _) = buf.set_stringn(px, rect.y, " ", usize::from(right - px), style);
+                px = nx;
+            }
+            if px < right {
+                let (nx, _) =
+                    buf.set_stringn(px, rect.y, text.as_ref(), usize::from(right - px), style);
+                px = nx;
+            }
+            if px < right {
+                buf.set_stringn(px, rect.y, " ", usize::from(right - px), style);
             }
             // Orange count badge after PROBLEMS. In images mode it's a raster
             // circle (matching the activity-bar badges) emitted post-frame, so
             // the cells stay blank strip_bg and we just record the anchor.
             // Otherwise the powerline-cap pill is drawn as text.
-            if *badge_w > 0 {
-                let bx = rect.x + unicode_width::UnicodeWidthStr::width(label.as_str()) as u16;
+            if badge_w > 0 {
+                let bx = rect.x + label_w;
                 if let Some((fill, ink)) = badge_tint {
-                    if bx < right {
-                        buf.set_stringn(
-                            bx,
-                            rect.y,
-                            format!(" {count} "),
-                            right.saturating_sub(bx) as usize,
-                            Style::default().fg(ink).bg(fill),
-                        );
+                    let bstyle = Style::default().fg(ink).bg(fill);
+                    let mut cx = bx;
+                    for piece in [" ", count_str, " "] {
+                        if cx >= right {
+                            break;
+                        }
+                        let (nx, _) =
+                            buf.set_stringn(cx, rect.y, piece, usize::from(right - cx), bstyle);
+                        cx = nx;
                     }
                 } else if images {
                     if bx < right {
                         self.problems_badge_cell = Some((bx, rect.y));
                     }
                 } else {
-                    let badge_text = format!("{count}");
                     let cap_style = Style::default().fg(orange).bg(strip_bg);
                     if bx < right {
                         buf.set_string(bx, rect.y, "\u{e0b6}", cap_style);
@@ -1146,7 +1220,7 @@ impl App {
                         buf.set_stringn(
                             inner_start,
                             rect.y,
-                            &badge_text,
+                            count_str,
                             right.saturating_sub(inner_start) as usize,
                             Style::default()
                                 .fg(badge_fg)
@@ -1154,7 +1228,7 @@ impl App {
                                 .add_modifier(Modifier::BOLD),
                         );
                     }
-                    let cap_r = inner_start + badge_text.chars().count() as u16;
+                    let cap_r = inner_start + count_str.len() as u16;
                     if cap_r < right {
                         buf.set_string(cap_r, rect.y, "\u{e0b4}", cap_style);
                     }
@@ -1163,10 +1237,8 @@ impl App {
             // The active-tab underline (VS Code's indicator) hugs the word only,
             // stopping before the padding spaces and the pill.
             if is_active {
-                let leading = label.chars().take_while(|c| *c == ' ').count() as u16;
-                let word_len = unicode_width::UnicodeWidthStr::width(label.trim()) as u16;
                 let start = rect.x + leading;
-                for ux in start..(start + word_len).min(right) {
+                for ux in start..(start + text_w).min(right) {
                     let cell = &mut buf[(ux, rect.y)];
                     cell.modifier.insert(Modifier::UNDERLINED);
                     // VS Code's `panelTitle.activeBorder`: the accent.
@@ -1175,8 +1247,10 @@ impl App {
                     }
                 }
             }
+            last_right = rect.right();
+            x = x.saturating_add(w + 1);
         }
-        self.paint_panel_actions(buf, strip, placed.last().map_or(strip.x, |p| p.2.right()));
+        self.paint_panel_actions(buf, strip, last_right);
     }
 
     /// Croft Loch's top edge for a view sharing the panel (PROBLEMS, OUTPUT,
@@ -1219,7 +1293,7 @@ impl App {
             buf.set_string(bx, strip.y, label, style);
             rect
         };
-        self.panel_maximize_button = place(if self.terminal_maximized {
+        self.panel_hits.maximize_button = place(if self.terminal_maximized {
             PANEL_RESTORE_LABEL
         } else {
             PANEL_MAXIMIZE_LABEL
@@ -1227,9 +1301,9 @@ impl App {
         // With one terminal there is nothing to focus against.
         if self.bottom_panel_tab == BottomPanelTab::Terminal
             && self.terminals.len() > 1
-            && !self.panel_maximize_button.is_empty()
+            && !self.panel_hits.maximize_button.is_empty()
         {
-            self.terminal_focus_button = place(if self.terminal_pane_maximized {
+            self.panel_hits.focus_button = place(if self.terminal_pane_maximized {
                 TERMINAL_RESTORE_LABEL
             } else {
                 TERMINAL_MAX_LABEL
@@ -1446,8 +1520,28 @@ impl App {
             KeyCode::Down => self.problems.scroll_down(1),
             KeyCode::PageUp => self.problems.scroll_up(10),
             KeyCode::PageDown => self.problems.scroll_down(10),
+            KeyCode::Left if !self.problems.text_filter.is_empty() => {
+                self.problems.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))
+                });
+            }
+            KeyCode::Right if !self.problems.text_filter.is_empty() => {
+                self.problems.move_filter_caret(|t, c| {
+                    crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
+                });
+            }
+            KeyCode::Home if !self.problems.text_filter.is_empty() => {
+                self.problems.move_filter_caret(|_, _| 0);
+            }
+            KeyCode::End if !self.problems.text_filter.is_empty() => {
+                self.problems
+                    .move_filter_caret(|t, _| crate::widgets::line_edit::char_len(t));
+            }
+            KeyCode::Delete if !self.problems.text_filter.is_empty() => {
+                self.problems.delete_filter(key_walks_by_word(key));
+            }
             KeyCode::Backspace if !self.problems.text_filter.is_empty() => {
-                self.problems.pop_filter_char();
+                self.problems.backspace_filter(key_walks_by_word(key));
             }
             KeyCode::Char(c)
                 if !key.modifiers.intersects(
@@ -1476,9 +1570,17 @@ impl App {
 
     /// Keys while the PORTS tab owns the panel pane. `⏎` opens (forwarding first
     /// on a remote port), `f` forwards without opening, `c` copies the address,
-    /// `x` stops watching (and tears the tunnel down).
+    /// `x` stops watching (and tears the tunnel down), `r` requests an
+    /// immediate socket scan.
     pub(super) fn handle_ports_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('r')
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
+                ) =>
+            {
+                self.port_poll_cadence.request();
+            }
             KeyCode::Up => self.ports.move_selection(-1),
             KeyCode::Down => self.ports.move_selection(1),
             KeyCode::Esc => self.focus_pane(Pane::Editor),
@@ -1495,7 +1597,7 @@ impl App {
     /// reachable.
     pub(super) fn port_origin(&self) -> crate::widgets::ports::PortOrigin {
         use crate::widgets::ports::PortOrigin;
-        if self.is_remote {
+        if self.session.is_remote {
             PortOrigin::Remote(remote_host_label())
         } else {
             PortOrigin::Local
@@ -1508,6 +1610,26 @@ impl App {
     /// the PORTS tab silently. Returns whether anything changed (for redraw).
     pub(super) fn drain_ports_and_poll(&mut self) -> bool {
         let mut changed = false;
+        let now = std::time::Instant::now();
+        let output_bytes = self.total_terminals_output_bytes();
+        if output_bytes != self.port_poll_output_bytes {
+            self.port_poll_output_bytes = output_bytes;
+            self.port_poll_cadence.activity();
+        }
+        if !self
+            .terminals
+            .iter()
+            .filter_map(|t| t.pid().map(|p| p as i32))
+            .eq(self.port_poll_pids.iter().copied())
+        {
+            self.port_poll_pids.clear();
+            self.port_poll_pids.extend(
+                self.terminals
+                    .iter()
+                    .filter_map(|t| t.pid().map(|p| p as i32)),
+            );
+            self.port_poll_cadence.activity();
+        }
         if self
             .port_toast
             .as_ref()
@@ -1522,6 +1644,9 @@ impl App {
             .iter()
             .flat_map(|t| t.drain_ports())
             .collect();
+        if !scraped.is_empty() {
+            self.port_poll_cadence.activity();
+        }
         for hit in scraped {
             let port = hit.port;
             let process = hit.process.clone();
@@ -1551,10 +1676,20 @@ impl App {
             }
             Some(crate::jobs::Poll::Died) => {
                 self.port_poll = None;
+                self.port_poll_cadence.completed(false);
                 None
             }
         };
-        if let Some(poll) = polled {
+        if let Some(mut poll) = polled {
+            poll.hits.sort_by_key(|h| h.port);
+            // Failed scans are not evidence of stability. Keep retrying them
+            // at the base interval, and never retire ports on missing evidence.
+            let complete = poll.scoped_complete && poll.listening.is_some();
+            let unchanged = complete && self.port_poll_previous.as_ref() == Some(&poll);
+            self.port_poll_cadence.completed(unchanged);
+            if complete {
+                self.port_poll_previous = Some(poll.clone());
+            }
             for hit in poll.hits {
                 if self
                     .ports
@@ -1573,21 +1708,17 @@ impl App {
                     changed = true;
                 }
                 // A dropped forward's tunnel is no longer needed — cancel it.
-                for (local, remote) in outcome.torn_down {
-                    self.request_remote_unforward(local, remote);
+                for (local, remote, remote_ipv6) in outcome.torn_down {
+                    self.request_remote_unforward(local, remote, remote_ipv6);
                 }
             }
         }
         // On cadence, kick off a fresh poll off-thread — `lsof`/`ps` block for
         // tens of ms and must never run on the event loop. One in flight max.
-        if self.last_port_poll.elapsed() >= PORT_POLL_INTERVAL && self.port_poll.is_none() {
-            self.last_port_poll = std::time::Instant::now();
-            let pids: Vec<i32> = self
-                .terminals
-                .iter()
-                .filter_map(|t| t.pid().map(|p| p as i32))
-                .collect();
-            if !pids.is_empty() {
+        if self.port_poll_cadence.due(now) && self.port_poll.is_none() {
+            self.port_poll_cadence.started(now);
+            if !self.port_poll_pids.is_empty() {
+                let pids = self.port_poll_pids.clone();
                 // A poll that cannot start is tried again on the next
                 // cadence tick.
                 let job =
@@ -1597,17 +1728,28 @@ impl App {
                         // the unscoped one says what is still UP, which the subtree
                         // cannot answer for a port nobody in it owns.
                         let mut hits: Vec<crate::port_detect::PortHit> = Vec::new();
+                        let mut scoped_complete = true;
                         for pid in pids {
-                            for hit in crate::port_detect::poll_listeners(pid) {
+                            let (scoped_hits, complete) = crate::port_detect::poll_listeners(pid);
+                            scoped_complete &= complete;
+                            for hit in scoped_hits {
                                 if !hits.iter().any(|h| h.port == hit.port) {
                                     hits.push(hit);
                                 }
                             }
                         }
                         let listening = crate::port_detect::poll_all_listening();
-                        PortPoll { hits, listening }
+                        PortPoll {
+                            scoped_complete,
+                            hits,
+                            listening,
+                        }
                     });
-                self.port_poll = job.ok();
+                if let Ok(job) = job {
+                    self.port_poll = Some(job);
+                } else {
+                    self.port_poll_cadence.completed(false);
+                }
             }
         }
         changed
@@ -1617,7 +1759,7 @@ impl App {
         self.port_toast = Some(PortToast {
             port,
             process,
-            origin_remote: self.is_remote,
+            origin_remote: self.session.is_remote,
             shown_at: std::time::Instant::now(),
             buttons: Vec::new(),
         });
@@ -1630,8 +1772,11 @@ impl App {
         let Some(entry) = self.ports.selected() else {
             return;
         };
+        let remote_ipv6 = entry.remote_ipv6;
         match plan_port_open(entry, self.drop_relay_active()) {
-            PortOpenAction::Forward(port) => self.request_remote_forward(port, true),
+            PortOpenAction::Forward(port) => {
+                self.request_remote_forward_target(port, remote_ipv6, true);
+            }
             PortOpenAction::OpenViaRelay(url) => {
                 self.request_remote_url_open(url.clone());
                 self.status = format!("Opening {url} in your local browser");
@@ -1654,16 +1799,21 @@ impl App {
             return;
         }
         let port = entry.port;
-        self.request_remote_forward(port, false);
+        let remote_ipv6 = entry.remote_ipv6;
+        self.request_remote_forward_target(port, remote_ipv6, false);
     }
 
     pub(super) fn ports_copy_selected(&mut self) {
         let Some(entry) = self.ports.selected() else {
             return;
         };
-        let addr = entry
-            .open_url()
-            .unwrap_or_else(|| format!("localhost:{}", entry.port));
+        let addr = entry.open_url().unwrap_or_else(|| {
+            if entry.remote_ipv6 {
+                format!("[::1]:{}", entry.port)
+            } else {
+                format!("localhost:{}", entry.port)
+            }
+        });
         let landing = self.copy_where_pasted(&addr);
         self.status = format!("Copied {addr}{}", landing.note());
     }
@@ -1674,6 +1824,7 @@ impl App {
             return;
         };
         let port = entry.port;
+        let remote_ipv6 = entry.remote_ipv6;
         let forwarded = matches!(
             (&entry.origin, entry.forwarded, entry.local_port),
             (PortOrigin::Remote(_), true, Some(_))
@@ -1682,12 +1833,12 @@ impl App {
         // server running and the row in place, so the port must stay
         // detectable; dismissing the row is the one that suppresses it.
         if forwarded {
-            if let Some((local, remote)) = self.ports.stop_forwarding(port) {
-                self.request_remote_unforward(local, remote);
+            if let Some((local, remote)) = self.ports.stop_forwarding_target(port, remote_ipv6) {
+                self.request_remote_unforward(local, remote, remote_ipv6);
             }
             self.status = format!("Stopped forwarding port {port} (the server keeps running)");
         } else {
-            self.ports.remove(port);
+            self.ports.remove_target(port, remote_ipv6);
             self.status = format!("Dismissed port {port} from the list (the server keeps running)");
         }
     }

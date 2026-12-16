@@ -1,3 +1,4 @@
+use crate::idle_wait::SendToUi;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -206,6 +207,15 @@ impl FsWatch {
 
     pub fn sync_open_file_mtime(&mut self, open_paths: &[PathBuf]) {
         self.poll_open_files = Self::stamp_all(open_paths);
+    }
+
+    /// Rebaseline only the open paths just reloaded in-app (such as Search
+    /// Replace All, #1052), leaving every other open file's poll stamp
+    /// untouched so unrelated external edits are never hidden.
+    pub fn sync_reloaded_file_mtimes(&mut self, reloaded: &[PathBuf]) {
+        for p in reloaded {
+            self.poll_open_files.insert(p.clone(), Self::file_stamp(p));
+        }
     }
 
     fn stamp_all(paths: &[PathBuf]) -> BTreeMap<PathBuf, Option<(SystemTime, u64)>> {
@@ -480,7 +490,7 @@ impl FsWatch {
     /// last poll saw. A path we have no previous stamp for (a tab just opened)
     /// is only baselined — it is not a change — and a path that has gone away
     /// with its tab simply drops out.
-    fn poll_open_file_change(&mut self, open_paths: &[PathBuf]) -> bool {
+    pub(super) fn poll_open_file_change(&mut self, open_paths: &[PathBuf]) -> bool {
         let current = Self::stamp_all(open_paths);
         let changed = current.iter().any(
             |(path, stamp)| matches!(self.poll_open_files.get(path), Some(old) if old != stamp),
@@ -524,7 +534,7 @@ impl FsWatch {
             // Until it is installed, the adaptive poll covers the tree.
             crate::startup_gate::wait();
             if let Ok(pair) = Self::spawn_watcher_sharing(&root, shares) {
-                let _ = init_tx.send(pair);
+                let _ = init_tx.send_to_ui(pair);
             }
         });
         init_rx
@@ -539,8 +549,10 @@ impl FsWatch {
         use notify::RecursiveMode;
         use notify_debouncer_full::new_debouncer;
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut debouncer = new_debouncer(Duration::from_millis(100), None, tx)
-            .context("creating filesystem watcher")?;
+        let mut debouncer = new_debouncer(Duration::from_millis(100), None, move |result| {
+            let _ = tx.send_to_ui(result);
+        })
+        .context("creating filesystem watcher")?;
         // The watcher backend is fundamentally different on the two
         // first-class targets, so the install strategy MUST differ too -
         // a single uniform strategy is pathological on one of them:

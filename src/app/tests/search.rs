@@ -1004,8 +1004,8 @@ fn resting_on_a_search_result_arms_a_hint_with_its_full_path() {
                 let line: String = (0..buf.area.width)
                     .map(|x| buf[(x, y)].symbol().to_string())
                     .collect();
-                line.find(" mod.rs:1:")
-                    .map(|at| (line[..at].chars().count() as u16 + 2, y))
+                line.find("mod.rs:1:")
+                    .map(|at| (line[..at].chars().count() as u16 + 1, y))
             })
             .collect()
     };
@@ -1827,6 +1827,106 @@ fn replace_all_skips_files_open_with_unsaved_changes() {
         app.status.contains("skipped dirty.txt") && app.status.contains("unsaved"),
         "the skip is named; was {:?}",
         app.status
+    );
+}
+
+/// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
+/// tab (or non-UTF-8 file), the open clean tab reloads immediately as part of
+/// Replace All and a subsequent external-change sweep must NOT overwrite the
+/// Replace All summary with "Reloaded ... (external change)". The confirmation
+/// modal also names the skipped dirty file before confirming.
+#[test]
+fn replace_all_reloads_open_clean_tabs_without_overwriting_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clean = tmp.path().join("crlf.txt");
+    let dirty = tmp.path().join("case.py");
+    let latin1 = tmp.path().join("latin1.txt");
+    std::fs::write(&clean, "beta one\r\n").unwrap();
+    std::fs::write(&dirty, "beta two\n").unwrap();
+    std::fs::write(&latin1, b"caf\xe9 beta three\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&clean).unwrap();
+    app.editor.open_pinned(&dirty).unwrap();
+    app.editor.insert_char('#'); // dirty tab
+    assert!(app.editor.dirty);
+
+    app.search.root = tmp.path().to_path_buf();
+    app.search.query = String::from("beta");
+    app.search.replace = String::from("delta");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+
+    assert_eq!(app.pending_replace_all, Some((1, 1, 1)));
+    assert_eq!(app.pending_replace_all_skipped, vec![dirty.clone()]);
+    assert!(
+        app.replace_all_skip_notice(1).contains("case.py"),
+        "modal skip notice should name the skipped file: {}",
+        app.replace_all_skip_notice(1)
+    );
+
+    app.confirm_pending_replace_all();
+    assert!(
+        app.status.contains("skipped case.py") && app.status.contains("latin1.txt"),
+        "summary should name skipped and unrewritable files; was {:?}",
+        app.status
+    );
+    let summary = app.status.clone();
+
+    // Open clean tab already has the rewritten text in memory.
+    let clean_tab = app
+        .editor
+        .editors
+        .iter()
+        .find(|e| e.path.as_deref() == Some(clean.as_path()))
+        .expect("clean tab still open");
+    assert_eq!(clean_tab.lines, vec![String::from("delta one")]);
+
+    // A subsequent FS watcher sweep must see no external change and leave the
+    // Replace All summary untouched.
+    assert!(
+        !app.reload_open_file_after_external_change(),
+        "rewritten clean tab should already match disk"
+    );
+    assert_eq!(
+        app.status, summary,
+        "watcher sweep must not overwrite the Replace All summary"
+    );
+
+    // Unrelated open files must NOT be rebaselined by Replace All: an external
+    // change made to another open tab before Replace All is still detected by
+    // the polling fallback.
+    let unrelated = tmp.path().join("other.txt");
+    std::fs::write(&unrelated, "untouched\n").unwrap();
+    app.editor.open_pinned(&unrelated).unwrap();
+    app.sync_open_file_poll_mtime();
+    std::fs::write(&unrelated, "external edit from outside\n").unwrap();
+    // Run another Replace All on crlf.txt (delta -> gamma).
+    app.search.query = String::from("delta");
+    app.search.replace = String::from("gamma");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+    let polled_paths = app.polled_open_file_paths();
+    assert!(
+        app.fs_watch.poll_open_file_change(&polled_paths),
+        "polling fallback must still detect the unrelated open file's external edit"
+    );
+    assert!(
+        app.reload_open_file_after_external_change(),
+        "unrelated open file's external edit must still be picked up"
+    );
+    let other_tab = app
+        .editor
+        .editors
+        .iter()
+        .find(|e| e.path.as_deref() == Some(unrelated.as_path()))
+        .expect("other tab open");
+    assert_eq!(
+        other_tab.lines,
+        vec![String::from("external edit from outside")]
     );
 }
 
@@ -3407,4 +3507,352 @@ fn a_longer_whole_query_puts_the_find_caret_at_its_end() {
     let st = app.editor_find.as_ref().unwrap();
     assert_eq!(st.query, "abcdef");
     assert_eq!(st.caret(), 6);
+}
+
+/// #2009: arrow keys, Home/End, Backspace and Delete edit inside the Search
+/// sidebar's "files to include" box end-to-end through `handle_key`.
+#[test]
+fn files_to_include_box_navigates_and_edits_with_arrows() {
+    use crate::widgets::search::SearchField;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.focus_pane(Pane::Tree);
+    app.search.toggle_details();
+    app.search.focus_field(SearchField::Include);
+    for c in "src/.rs".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Char('*'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.search.include, "src/*.rs");
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.search.include, "rc/*.rs");
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.search.include, "rc/*.r");
+}
+
+/// #2009: the Settings editor search box navigates and edits with arrows while
+/// preserving Delete as "reset selected setting" and keeping an empty query
+/// free of cursor styling.
+#[test]
+fn settings_editor_query_navigates_with_arrows_and_preserves_delete_reset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.open_settings_editor();
+    // Empty query renders "> " without reversing the caret cell (golden parity).
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let rect = app.settings_editor.as_ref().unwrap().last_rect;
+    let buf = term.backend().buffer();
+    assert!(
+        !buf[(rect.x + 4, rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED),
+        "empty settings query keeps its unhighlighted cell"
+    );
+
+    for c in "ato".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.settings_editor.as_ref().unwrap().query, "auto");
+    assert_eq!(app.settings_editor.as_ref().unwrap().query_caret(), 2);
+
+    // Bracketed paste lands at the caret in one bulk edit, not at the end.
+    app.handle_paste("_save");
+    assert_eq!(app.settings_editor.as_ref().unwrap().query, "au_saveto");
+    for _ in 0..5 {
+        app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(app.settings_editor.as_ref().unwrap().query, "auto");
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.settings_editor.as_ref().unwrap().query_caret(), 0);
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.settings_editor.as_ref().unwrap().query_caret(), 4);
+
+    // Delete resets the selected setting rather than deleting query text.
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.settings_editor.as_ref().unwrap().query,
+        "auto",
+        "Delete keeps its documented 'Del reset' role in Settings"
+    );
+
+    // Caret cell visually moves with Left.
+    term.draw(|f| app.render(f)).unwrap();
+    let rect = app.settings_editor.as_ref().unwrap().last_rect;
+    assert!(
+        term.backend().buffer()[(rect.x + 4, rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED),
+        "caret at index 0 highlights the first query cell"
+    );
+}
+
+/// #2009: the Shortcuts modal filter navigates and edits with Left/Right/Delete
+/// while keeping Home/End scrolling the list.
+#[test]
+fn shortcuts_modal_filter_navigates_with_left_right_and_moves_caret_glyph() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.open_shortcuts_modal();
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE))
+        .unwrap();
+    for c in "ac".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let screen = screen_text(&term);
+    assert!(
+        screen.contains("filter: a\u{258f}c"),
+        "caret glyph renders at the moved caret:\n{screen}"
+    );
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.shortcuts_modal.as_ref().unwrap().filter, "abc");
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.shortcuts_modal.as_ref().unwrap().filter, "ab");
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_paste("XY");
+    assert_eq!(app.shortcuts_modal.as_ref().unwrap().filter, "aXYb");
+}
+
+/// #2009: the SSH Connect dialog navigates with arrows in both plain and
+/// masked password inputs and moves the published hardware cursor with it.
+#[test]
+fn connect_dialog_navigates_with_arrows_in_plain_and_secret_inputs() {
+    use crate::remote_connect::PromptKind;
+    use crate::widgets::connect_dialog::ConnectDialog;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut dialog = ConnectDialog::new(String::from("box"));
+    dialog.set_prompt(PromptKind::VerificationCode, String::from("2FA code:"));
+    app.connect_dialog = Some(dialog);
+    for c in "134".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.connect_dialog.as_ref().unwrap().input, "1234");
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.connect_dialog.as_ref().unwrap().input, "124");
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('0'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.connect_dialog.as_ref().unwrap().input, "0124");
+
+    // Masked password input also supports Left/Right and moves `cursor_screen_pos`.
+    app.connect_dialog
+        .as_mut()
+        .unwrap()
+        .set_prompt(PromptKind::Password, String::from("Password:"));
+    for c in "ac".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let end_pos = app.connect_dialog.as_ref().unwrap().cursor_screen_pos();
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let mid_pos = app.connect_dialog.as_ref().unwrap().cursor_screen_pos();
+    assert_eq!(mid_pos.unwrap().0 + 1, end_pos.unwrap().0);
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.connect_dialog.as_ref().unwrap().input, "abc");
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_paste("12");
+    assert_eq!(app.connect_dialog.as_ref().unwrap().input, "a12bc");
+}
+
+/// #2009: Extensions, Remote, Problems, Debug REPL, SARIF query and Approval
+/// deny-reason inputs all support Left/Right/Home/End caret editing.
+#[test]
+fn remaining_panel_and_modal_boxes_navigate_with_arrows() {
+    // 1. Extensions filter (+ hardware caret moves, Delete does not edit filter).
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Extensions);
+    app.focus_pane(Pane::Tree);
+    for c in "pf".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let end_x = app.extensions.cursor_screen_pos(true).unwrap().0;
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let mid_x = app.extensions.cursor_screen_pos(true).unwrap().0;
+    assert_eq!(mid_x + 1, end_x, "Extensions hardware caret moved left");
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.extensions.filter_text(), "pdf");
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.extensions.filter_text(),
+        "pdf",
+        "Delete stays uninstall in Extensions"
+    );
+
+    // 2. Remote host filter.
+    app.set_sidebar_view(SidebarView::Remote);
+    app.focus_pane(Pane::Tree);
+    for c in "prd".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('o'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.remote.filter, "prod");
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.remote.filter, "rod");
+
+    // 3. Problems free-text filter.
+    app.set_bottom_panel_tab(BottomPanelTab::Problems);
+    app.focus_pane(Pane::Terminal);
+    for c in "wrn".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.problems.text_filter, "warn");
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.problems.text_filter, "wan");
+
+    // 4. Run & Debug REPL prompt.
+    app.set_sidebar_view(SidebarView::RunDebug);
+    app.focus_pane(Pane::Tree);
+    app.run_debug.debug_active = true;
+    app.run_debug.row_cursor = None;
+    for c in "x+1".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.run_debug.repl_input, "+ 1");
+
+    // 5. SARIF results query box (+ caret glyph moves in render).
+    let (sarif_tmp, log) = sarif_fixture();
+    let mut sarif_app = App::new(sarif_tmp.path().to_path_buf()).unwrap();
+    sarif_app.editor.open(&log).unwrap();
+    sarif_app.focus_pane(Pane::Editor);
+    sarif_app
+        .handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE))
+        .unwrap();
+    for c in "ac".chars() {
+        sarif_app
+            .handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    sarif_app
+        .handle_key(key(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    let mut sarif_term =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+    sarif_term.draw(|f| sarif_app.render(f)).unwrap();
+    assert!(
+        screen_text(&sarif_term).contains("/ a▏c"),
+        "SARIF query renders caret at moved position"
+    );
+    sarif_app
+        .handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(sarif_app.editor.sarif.as_ref().unwrap().query_text, "abc");
+    sarif_app
+        .handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(sarif_app.editor.sarif.as_ref().unwrap().query_text, "ab");
+
+    // 6. Agent approval deny-reason box.
+    let now = std::time::Instant::now();
+    let mut ui = crate::agent_approval::ApprovalUi::new(now - crate::agent_approval::ARM_DELAY);
+    assert!(
+        ui.key(key(KeyCode::Char('r'), KeyModifiers::NONE), now, 5)
+            .is_none()
+    );
+    for c in "ac".chars() {
+        assert!(
+            ui.key(key(KeyCode::Char(c), KeyModifiers::NONE), now, 5)
+                .is_none()
+        );
+    }
+    assert!(
+        ui.key(key(KeyCode::Left, KeyModifiers::NONE), now, 5)
+            .is_none()
+    );
+    assert!(
+        ui.key(key(KeyCode::Char('b'), KeyModifiers::NONE), now, 5)
+            .is_none()
+    );
+    assert_eq!(ui.reason.as_deref(), Some("abc"));
+    assert_eq!(ui.reason_caret(), 2);
+    ui.paste_reason("!");
+    assert_eq!(ui.reason.as_deref(), Some("ab!c"));
+    assert!(
+        ui.key(key(KeyCode::Delete, KeyModifiers::NONE), now, 5)
+            .is_none()
+    );
+    assert_eq!(ui.reason.as_deref(), Some("ab!"));
 }

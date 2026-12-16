@@ -4,6 +4,8 @@ mod agent_approval;
 mod agent_hook;
 mod agent_lane;
 mod agents;
+#[cfg(test)]
+mod alloc_count;
 mod ansi_text;
 mod app;
 mod archive;
@@ -12,6 +14,7 @@ mod build_matchers;
 mod cell_map;
 mod cli;
 mod clipboard;
+mod cloud;
 mod code_lens;
 mod codeql_ast;
 mod codeql_cfg;
@@ -63,6 +66,7 @@ mod hot_exit;
 mod http_file;
 mod i18n;
 mod icons;
+mod idle_wait;
 mod import_vscode;
 mod inline_complete;
 mod install_session;
@@ -73,6 +77,7 @@ mod jsonc;
 mod jsonc_edit;
 mod keymap;
 mod launcher;
+mod line_edit;
 mod live_run;
 mod log_view;
 mod lsp;
@@ -138,6 +143,7 @@ mod session_host;
 mod session_record;
 mod session_state;
 mod settings_editor;
+mod settings_table;
 mod sheet;
 mod shell_integration;
 mod snippets;
@@ -163,6 +169,7 @@ mod triggers;
 mod undo_rebase;
 mod update_check;
 mod update_watch;
+mod user_menu;
 #[cfg(test)]
 mod view_boundary;
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -192,5 +199,7 @@ fn main() -> Result<()> {
         err.exit();
     }
     let cli = Cli::parse_from(args);
-    cli.run()
+    let res = cli.run();
+    paths::cleanup_session_scratch_dirs();
+    res
 }

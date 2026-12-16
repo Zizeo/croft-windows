@@ -985,6 +985,12 @@ pub struct CollabSession {
 }
 
 impl CollabSession {
+    #[cfg(unix)]
+    pub fn read_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        (!self.channel.is_dead()).then(|| self.channel.stream.as_fd())
+    }
+
     pub fn new(channel: CollabChannel, name: String) -> Self {
         Self {
             role: channel.role,

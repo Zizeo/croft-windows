@@ -131,29 +131,29 @@ impl App {
     /// or `y` answers it.
     fn paste_into_popup(&mut self, s: &str) -> bool {
         let text: String = s.chars().filter(|c| !c.is_control()).collect();
-        if self.pending_terminal_warning {
+        if self.pending_terminal_warning || self.message_card.is_some() {
             return true;
         }
         if let Some(ui) = self.approval_ui.as_mut() {
             // The reason for refusing an edit, once `r` has opened it.
-            if let Some(reason) = ui.reason.as_mut() {
-                reason.push_str(&text);
-            }
+            ui.paste_reason(&text);
             return true;
         }
         if let Some(dialog) = self.connect_dialog.as_mut() {
             // A password, passphrase or code; ignored while none is asked.
-            text.chars().for_each(|c| dialog.push_input_char(c));
+            dialog.push_input_str(&text);
             return true;
         }
-        if self.shortcuts_modal.is_some() {
+        if let Some(modal) = self.shortcuts_modal.as_mut() {
+            if modal.editing {
+                modal.type_filter_text(&text);
+            }
             return true;
         }
         if self.input_prompt.is_none()
             && let Some(ed) = self.settings_editor.as_mut()
         {
-            let query = format!("{}{text}", ed.query);
-            ed.set_query(query);
+            ed.type_query_text(&text);
             return true;
         }
         if let Some(prompt) = self.input_prompt.as_mut() {
@@ -207,6 +207,7 @@ impl App {
             || self.pending_stash_drop.is_some()
             || self.pending_discard_all
             || self.pending_run_block.is_some()
+            || self.pending_rerun_command.is_some()
         {
             return true;
         }
@@ -287,6 +288,28 @@ impl App {
                 self.editor
                     .set_search_highlight(None, crate::search::SearchOpts::default());
             }
+        }
+    }
+
+    /// Flip `multi_cursor_persist`: whether every caret survives ordinary
+    /// movement and Enter instead of collapsing to one. Saved as the mode
+    /// the next launch starts in, like Vim mode; under test it only writes a
+    /// config dir the test chose.
+    pub(super) fn toggle_multi_cursor_persist(&mut self) {
+        self.multi_cursor_persist = !self.multi_cursor_persist;
+        self.status = format!(
+            "Multi-Cursor Persistence: {}",
+            if self.multi_cursor_persist {
+                "on"
+            } else {
+                "off"
+            }
+        );
+        if !cfg!(test) || self.config_dir != crate::paths::config_dir() {
+            self.report_unsaved_setting(crate::prefs::save_multi_cursor_persist_in(
+                &self.config_dir,
+                self.multi_cursor_persist,
+            ));
         }
     }
 
@@ -521,7 +544,7 @@ impl App {
         // diff, sheet, image), so it sits above the text-only guards.
         // Local-macOS / local-Windows only, matching the Explorer chord and
         // the tab-menu entry; withheld on remote/headless sessions.
-        if !self.is_remote
+        if !self.session.is_remote
             && crate::platform::os::reveal_supported()
             && is_reveal_in_finder_key(key)
         {
@@ -576,6 +599,22 @@ impl App {
             if self.editor_is_text() {
                 self.editor.toggle_wrap();
             }
+            return;
+        }
+        // Cursor Align (Alt+A / Alt+F / Ctrl+Alt+A / Ctrl+Alt+L) pads
+        // every caret's selection into one column. It needs a real text
+        // buffer, so a diff, sheet or image tab swallows the chord untouched,
+        // as the comment and wrap chords above do.
+        if let Some(cmd) = align_command_for(key) {
+            if self.editor_is_text() {
+                self.run_command(cmd);
+            }
+            return;
+        }
+        // Alt+X: Send Selection/Line to Terminal — send the selection, or the
+        // caret's line, to the terminal pane and run it.
+        if is_run_selected_text_key(key) {
+            self.run_selected_text_in_terminal();
             return;
         }
         // Alt+O: C/C++: Switch Header/Source (#1360), as VS Code's clangd
@@ -826,11 +865,44 @@ impl App {
             self.editor.column_select(rows, cols);
             return;
         }
+        // Add Cursor Above / Below (Cmd+Opt+Up / Down, Ctrl+Alt+Up / Down):
+        // ahead of the multi-cursor collapse below so repeating the chord adds
+        // another caret instead of collapsing the existing extra carets first.
+        if self.editor.has_multi_cursor()
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && (key.modifiers.contains(KeyModifiers::SUPER)
+                || key.modifiers.contains(KeyModifiers::CONTROL))
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            match key.code {
+                KeyCode::Up => self.editor.add_cursor_above(),
+                KeyCode::Down => self.editor.add_cursor_below(),
+                _ => unreachable!(),
+            }
+            return;
+        }
         // While multi-cursor mode is live, printable typing / backspace /
         // delete fan out to every caret and Esc collapses back to one cursor.
         // Any other key collapses the carets and falls through to normal
         // single-cursor handling (e.g. an arrow moves just the primary).
+        // With `multi_cursor_persist` on, movement and Enter act on every
+        // caret instead; Esc and a mouse click still collapse.
         if self.editor.has_multi_cursor() {
+            // Vim Normal and Visual modes own their keys (Enter included), so
+            // the preference never reaches into them.
+            if self.multi_cursor_persist
+                && !(self.vim.enabled && self.vim.mode() != crate::vim::VimMode::Insert)
+            {
+                if let Some((motion, extend)) = multi_caret_motion(key) {
+                    self.editor.multi_move(motion, extend);
+                    return;
+                }
+                if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                    self.editor.multi_newline();
+                    return;
+                }
+            }
             match key.code {
                 KeyCode::Esc => {
                     self.editor.collapse_carets();
@@ -1053,7 +1125,14 @@ impl App {
             }
             return;
         }
-        if shift && alt && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+        // Copy Line Up/Down: Shift+Alt+Up/Down (VS Code's), or
+        // Cmd/Ctrl+Shift+Up/Down when `column_select_mode` is `shift_alt`,
+        // which gives Shift+Alt+arrows to Column Select.
+        let copy_line = match self.column_select_mode {
+            crate::prefs::ColumnSelectMode::VsCode => shift && alt,
+            crate::prefs::ColumnSelectMode::ShiftAlt => shift && cmd && !alt,
+        };
+        if copy_line && matches!(key.code, KeyCode::Up | KeyCode::Down) {
             match key.code {
                 KeyCode::Up => self.editor.duplicate_lines_up(),
                 KeyCode::Down => self.editor.duplicate_lines_down(),
@@ -1064,8 +1143,13 @@ impl App {
         // Expand / Shrink Selection (#254): Shift+Alt+Right/Left, VS Code's
         // smart-select chords. This deliberately claims what used to be
         // word-wise selection extension — the same collision VS Code
-        // resolves the same way.
-        if shift && alt && !cmd && matches!(key.code, KeyCode::Left | KeyCode::Right) {
+        // resolves the same way. With `column_select_mode` `shift_alt` the
+        // chord is Cmd/Ctrl+Shift+Alt+Right/Left instead.
+        let expand_chord = match self.column_select_mode {
+            crate::prefs::ColumnSelectMode::VsCode => shift && alt && !cmd,
+            crate::prefs::ColumnSelectMode::ShiftAlt => shift && alt && cmd,
+        };
+        if expand_chord && matches!(key.code, KeyCode::Left | KeyCode::Right) {
             if key.code == KeyCode::Right {
                 self.expand_selection();
             } else {
@@ -1300,14 +1384,27 @@ impl App {
         }
     }
 
+    /// Close any open vim undo group while keeping the active editor's carried
+    /// vertical column when no group was open (for vertical Vim motions).
+    fn end_vim_undo_groups_keeping_goal(&mut self) {
+        self.editor.end_undo_group_keeping_goal();
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            group.end_open_undo_groups();
+        }
+    }
+
     /// Apply one resolved vim intent to the editor. The vim state machine has
     /// already advanced its own mode; this only mutates the buffer/cursor.
     pub(super) fn apply_vim_action(&mut self, action: crate::vim::VimAction) {
-        use crate::vim::{Op, Target, VimAction};
+        use crate::vim::{Motion, Op, Target, VimAction};
         // A change runs from the command that enters Insert to the next vim
         // command, the `Esc` that leaves it: the operator's delete, the line
         // `o` opens and the typed text undo as one step, as in Vim (#934).
-        self.end_vim_undo_groups();
+        if matches!(action, VimAction::Move(Motion::Up | Motion::Down, _)) {
+            self.end_vim_undo_groups_keeping_goal();
+        } else {
+            self.end_vim_undo_groups();
+        }
         if matches!(
             action,
             VimAction::Insert(_)
@@ -2106,7 +2203,7 @@ impl App {
     /// over the SSH session as it did before the copy went home.
     pub(super) fn copy_where_pasted(&mut self, text: &str) -> CopyLanding {
         crate::clipboard::remember_copy(text);
-        if self.is_relay_session
+        if self.session.is_relay_session()
             && let Some(request_id) = self.push_clipboard_via_relay(text)
         {
             self.pending_relay_copies.push(PendingRelayCopy {
@@ -2195,14 +2292,13 @@ impl App {
     /// no Cmd+V in it, and a status line quoting a key the user never pressed
     /// reads as a bug report about the wrong thing.
     pub(super) fn paste_clipboard_into_terminal(&mut self) {
-        let text = crate::clipboard::read_string();
-        if text.is_none() && self.drop_relay_active() {
+        if self.session.is_relay_session() {
             self.request_remote_clipboard();
             return;
         }
-        // Without a relay, what croft last copied, as for any other paste
-        // inside croft (#933).
-        match text.or_else(crate::clipboard::last_copy) {
+        // Without a relay, read the host clipboard and fall back to what croft
+        // last copied, as for any other paste inside croft (#933).
+        match (self.clipboard_reader)().or_else(crate::clipboard::last_copy) {
             Some(text) if !text.is_empty() => {
                 self.paste_terminal_input(text.as_bytes());
             }
@@ -2344,7 +2440,7 @@ impl App {
     /// nothing copied in croft: reading it first made a Cut then Paste, or
     /// vim's `d` then `p`, put back whatever was on it before.
     pub(super) fn clipboard_text(&self) -> Option<String> {
-        if self.is_relay_session {
+        if self.session.is_relay_session() {
             return crate::clipboard::last_copy().or_else(self.clipboard_reader);
         }
         (self.clipboard_reader)().or_else(crate::clipboard::last_copy)
@@ -2541,6 +2637,7 @@ impl App {
         let mut line = String::from("clipboard\t");
         line.push_str(&request_id);
         line.push('\n');
+        let terminal_uid = self.terminals.get(self.active_terminal).map(|t| t.uid());
         match append_to_relay_log(&log_path, &line) {
             Ok(()) => {
                 self.pending_remote_pulls.push(PendingRemotePull {
@@ -2549,7 +2646,9 @@ impl App {
                     basename: String::from("clipboard.txt"),
                     dest_dir: PathBuf::new(),
                     started_at: std::time::Instant::now(),
-                    kind: RemotePullKind::Clipboard,
+                    kind: RemotePullKind::Clipboard { terminal_uid },
+                    open_after_forward: None,
+                    remote_ipv6: false,
                 });
                 self.status = String::from("Cmd+V: fetching local Mac clipboard via croft relay");
             }
@@ -2780,18 +2879,26 @@ impl App {
         }
     }
 
-    /// The `(rows, cols)` a column-select key moves the box head (#1560):
-    /// Cmd/Ctrl+Shift+Alt with an arrow moves one row or column and with
-    /// PageUp/PageDown one screen; while Column Selection Mode is on, plain
-    /// Shift does the same. `None` for every other key.
+    /// The `(rows, cols)` a column-select key moves the box head (#1560): an
+    /// arrow moves one row or column and PageUp/PageDown one screen, on
+    /// Cmd/Ctrl+Shift+Alt (`column_select_mode` `vscode`, the default) or on
+    /// Shift+Alt (`shift_alt`), whose Cmd/Ctrl+Shift+Alt Up/Down and
+    /// PageUp/PageDown keep working while its Left/Right are Expand / Shrink
+    /// Selection. While Column Selection Mode is on, plain Shift does the
+    /// same. `None` for every other key.
     pub(super) fn column_select_key(&self, key: KeyEvent) -> Option<(isize, isize)> {
         let m = key.modifiers;
         let shift = m.contains(KeyModifiers::SHIFT);
         let alt = m.contains(KeyModifiers::ALT);
         let cmd = m.contains(KeyModifiers::SUPER) || m.contains(KeyModifiers::CONTROL);
+        let shift_alt = self.column_select_mode == crate::prefs::ColumnSelectMode::ShiftAlt;
+        let plain = shift_alt && shift && alt && !cmd;
         let chord = cmd && shift && alt;
         let mode = self.editor.column_selection_mode && shift && !cmd && !alt;
-        if !chord && !mode {
+        if !plain && !chord && !mode {
+            return None;
+        }
+        if shift_alt && chord && matches!(key.code, KeyCode::Left | KeyCode::Right) {
             return None;
         }
         let page = self.editor.column_select_page();
@@ -2845,18 +2952,22 @@ impl App {
     }
 
     /// Make the terminal's caret match the typing mode: a block while the
-    /// editor has focus in overwrite mode, the steady bar croft runs with
-    /// otherwise. Emitted only when the wanted shape changes.
+    /// editor has focus in overwrite mode, a bar otherwise, and blinking
+    /// unless croft blinks it itself (`software_cursor_blink`) or a screen
+    /// reader wants it steady. Emitted only when the wanted style changes.
     pub(super) fn sync_caret_style(&mut self) {
-        let want_block = self.overwrite_mode && self.focus == Pane::Editor;
-        if want_block == self.caret_block_sent {
+        let block = self.overwrite_mode && self.focus == Pane::Editor;
+        let blinking = !self.software_cursor_blink && !self.screen_reader;
+        if (block, blinking) == self.caret_style_sent {
             return;
         }
-        self.caret_block_sent = want_block;
-        let style = if want_block {
-            crossterm::cursor::SetCursorStyle::SteadyBlock
-        } else {
-            crossterm::cursor::SetCursorStyle::SteadyBar
+        self.caret_style_sent = (block, blinking);
+        use crossterm::cursor::SetCursorStyle as S;
+        let style = match (block, blinking) {
+            (true, true) => S::BlinkingBlock,
+            (true, false) => S::SteadyBlock,
+            (false, true) => S::BlinkingBar,
+            (false, false) => S::SteadyBar,
         };
         let mut out = stdout();
         let _ = crossterm::execute!(out, style);
@@ -3162,4 +3273,47 @@ pub(super) fn is_plain_letter(key: KeyEvent, letter: char) -> bool {
     !(key.modifiers.contains(KeyModifiers::CONTROL)
         || key.modifiers.contains(KeyModifiers::SUPER)
         || key.modifiers.contains(KeyModifiers::ALT))
+}
+
+/// The multi-caret motion `key` asks for when `multi_cursor_persist` is on,
+/// and whether Shift extends the selection: arrows, PageUp/PageDown,
+/// Alt/Ctrl+Left/Right word-wise (Alt is the word modifier on macOS and Linux,
+/// as in the single-caret path), Home and End. Chords that mean something else
+/// on the way in — Alt+Up/Down moves a line, Cmd+Alt adds a caret,
+/// Shift+Alt+Left/Right grows a selection, Cmd+Home/End jumps to the file's
+/// ends — are left to their own handlers, so the preference only ever takes
+/// plain movement.
+fn multi_caret_motion(key: KeyEvent) -> Option<(crate::widgets::editor::CaretMotion, bool)> {
+    use crate::widgets::editor::CaretMotion;
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if key.modifiers.contains(KeyModifiers::SUPER) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up if !ctrl && !alt => Some((CaretMotion::Up, shift)),
+        KeyCode::Down if !ctrl && !alt => Some((CaretMotion::Down, shift)),
+        KeyCode::PageUp if !ctrl && !alt => Some((CaretMotion::PageUp, shift)),
+        KeyCode::PageDown if !ctrl && !alt => Some((CaretMotion::PageDown, shift)),
+        KeyCode::Left if !(alt && shift) => Some((
+            if alt || ctrl {
+                CaretMotion::WordLeft
+            } else {
+                CaretMotion::Left
+            },
+            shift,
+        )),
+        KeyCode::Right if !(alt && shift) => Some((
+            if alt || ctrl {
+                CaretMotion::WordRight
+            } else {
+                CaretMotion::Right
+            },
+            shift,
+        )),
+        KeyCode::Home if !ctrl && !alt => Some((CaretMotion::Home, shift)),
+        KeyCode::End if !ctrl && !alt => Some((CaretMotion::End, shift)),
+        _ => None,
+    }
 }

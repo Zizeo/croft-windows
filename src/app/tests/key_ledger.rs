@@ -882,10 +882,10 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
         vec![
             ("quit", on(app.quit)),
             ("drop_to_local", on(app.drop_to_local)),
-            ("minimap", on(app.minimap_visible)),
-            ("minimap_left", on(app.minimap_side == MinimapSide::Left)),
+            ("minimap", on(app.minimap.visible)),
+            ("minimap_left", on(app.minimap.side == MinimapSide::Left)),
             ("wrap", on(ed.wrap_enabled())),
-            ("zen", on(app.zen_mode)),
+            ("zen", on(app.zen_mode())),
             ("aux", on(app.secondary_side_bar_visible)),
             ("activity_bar", on(app.activity_bar_visible)),
             ("status_bar", on(app.status_bar_visible)),
@@ -999,10 +999,10 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
                     .as_ref()
                     .map(|(refs, i)| format!("{i}/{}", refs.len())),
             ),
-            ("hover", on(app.hover_popup.is_some())),
+            ("hover", on(app.hover.popup.is_some())),
             (
                 "completion",
-                app.completion_popup.as_ref().map(|c| {
+                app.completion.popup.as_ref().map(|c| {
                     let row = c.items.get(c.selected).map_or("", |r| &r.label);
                     format!("{} > {}", quote(&c.prefix), quote(row))
                 }),
@@ -1010,10 +1010,22 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
             ("signature", on(app.signature_help_popup.is_some())),
             ("comment", on(ed.comment_focus.is_some())),
             ("leader", on(app.cmd_k_leader.is_some())),
-            ("recording_shortcut", on(app.recording_shortcut.is_some())),
-            ("confirm_shortcut", on(app.confirming_shortcut.is_some())),
-            ("scrubber", on(app.scrubber.is_some())),
-            ("scrub_view", on(app.scrub_view.is_some())),
+            (
+                "recording_shortcut",
+                on(matches!(
+                    app.shortcut_capture,
+                    Some(ShortcutCapture::Recording { .. })
+                )),
+            ),
+            (
+                "confirm_shortcut",
+                on(matches!(
+                    app.shortcut_capture,
+                    Some(ShortcutCapture::Confirming { .. })
+                )),
+            ),
+            ("scrubber", on(app.scrub.scrubber.is_some())),
+            ("scrub_view", on(app.scrub.view.is_some())),
             ("tour", on(app.tour.is_some())),
             ("unsaved", on(app.pending_unsaved.is_some())),
             ("lossy_save", on(app.pending_lossy_save.is_some())),
@@ -1022,6 +1034,7 @@ fn fields(app: &App, root: &Path, read: &[String; 5], hide_ids: bool) -> Fields 
             ("stash_drop", on(app.pending_stash_drop.is_some())),
             ("discard_all", on(app.pending_discard_all)),
             ("run_block", on(app.pending_run_block.is_some())),
+            ("rerun_command", on(app.pending_rerun_command.is_some())),
             ("terminal_paste", on(app.pending_terminal_paste.is_some())),
             ("terminal_warning", on(app.pending_terminal_warning)),
             ("broadcast", on(app.pending_broadcast_enable)),
@@ -1473,8 +1486,8 @@ fn build(ctx: &Context) -> Built {
     let cache = crate::session_state::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
     let mut app = App::new(root.clone()).unwrap();
     super::golden::without_user_files(&mut app, &tmp.path().join("config"));
-    app.lsp = None;
-    app.is_remote = false;
+    app.lsp.manager = None;
+    app.session.is_remote = false;
     app.selected_debug_config = Some(String::from("Ledger"));
     let quiet = PtyTerminal::new_running(
         "/bin/sh",

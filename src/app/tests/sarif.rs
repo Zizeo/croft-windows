@@ -246,7 +246,7 @@ fn sarif_columns_are_chosen_with_c_shown_on_rows_and_remembered() {
         app.editor.open(&log).unwrap();
         // The row is read at a fixed width; the minimap strip, drawn in
         // every terminal since #1231, would take six of its columns.
-        app.minimap_visible = false;
+        app.minimap.visible = false;
         assert!(
             app.editor.sarif.as_ref().unwrap().columns.is_empty(),
             "none by default"
@@ -468,16 +468,17 @@ fn a_codeql_query_suite_runs_through_database_analyze_into_sarif() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = tempfile::tempdir().unwrap();
         let mut app = codeql_query_fixture(tmp.path(), "select 1");
-        app.codeql_program = fake_codeql(bin.path(), r#"{"version":"2.1.0","runs":[]}"#, 0, "");
+        app.codeql_jobs.program =
+            fake_codeql(bin.path(), r#"{"version":"2.1.0","runs":[]}"#, 0, "");
         // `resolve queries` answers with the suite's queries: one alert
         // query, listed in a file the test can switch to a table query.
         let alert = tmp.path().join("Alert.ql");
         std::fs::write(&alert, "/** @kind problem */ select 1").unwrap();
         let listed = bin.path().join("resolved.json");
         std::fs::write(&listed, format!("[\"{}\"]", alert.display())).unwrap();
-        let script = std::fs::read_to_string(&app.codeql_program).unwrap();
+        let script = std::fs::read_to_string(&app.codeql_jobs.program).unwrap();
         std::fs::write(
-            &app.codeql_program,
+            &app.codeql_jobs.program,
             script.replacen(
                 "\n",
                 &format!(
@@ -490,7 +491,7 @@ fn a_codeql_query_suite_runs_through_database_analyze_into_sarif() {
         .unwrap();
         app.run_command(Command::CodeqlRunQuerySuite);
         assert_eq!(app.status, "Open a .qls query suite to run it");
-        assert!(app.codeql_run.is_none());
+        assert!(app.codeql_jobs.run.is_none());
 
         let suite = tmp.path().join("s.qls");
         std::fs::write(&suite, "- queries: .\n").unwrap();
@@ -502,7 +503,7 @@ fn a_codeql_query_suite_runs_through_database_analyze_into_sarif() {
             app.status,
             "Save s.qls before running it: CodeQL reads it from disk"
         );
-        assert!(app.codeql_run.is_none());
+        assert!(app.codeql_jobs.run.is_none());
         app.editor.dirty = false;
         app.run_command(Command::CodeqlRunQuerySuite);
         assert!(
@@ -698,7 +699,8 @@ fn an_open_sarif_log_publishes_its_results_as_diagnostics() {
     assert!(app.sync_sarif_diagnostics(), "publishing is a change");
     let target = tmp.path().join("src/a.rs");
     let by_source = app
-        .lsp_diagnostics
+        .lsp
+        .diagnostics
         .get(&target)
         .expect("the result's file has diagnostics");
     let diags = by_source.get("SARIF: lint").expect("keyed by the tool");
@@ -734,12 +736,13 @@ fn closing_the_sarif_tab_withdraws_its_diagnostics() {
     app.editor.open(&log).unwrap();
     app.sync_sarif_diagnostics();
     let target = tmp.path().join("src/a.rs");
-    assert!(app.lsp_diagnostics.contains_key(&target));
+    assert!(app.lsp.diagnostics.contains_key(&target));
     // Replace the log's tab with an ordinary file: no SARIF view is open.
     app.editor.open(&target).unwrap();
     assert!(app.sync_sarif_diagnostics(), "withdrawing is a change");
     assert!(
-        app.lsp_diagnostics
+        app.lsp
+            .diagnostics
             .get(&target)
             .is_none_or(|m| !m.contains_key("SARIF: lint")),
         "nothing left behind"
@@ -836,7 +839,8 @@ fn sarif_fix_tab_previews_and_f_applies_the_fix_as_an_unsaved_edit() {
         again.sync_sarif_diagnostics();
         assert!(
             again
-                .lsp_diagnostics
+                .lsp
+                .diagnostics
                 .get(&tmp.path().join("q.rs"))
                 .is_none_or(|m| m.values().all(|v| v.is_empty())),
             "fixed results are withdrawn from the editor"
@@ -1658,4 +1662,146 @@ esac
             "prompt downloads nothing: {calls}"
         );
     });
+}
+
+/// #1093: on narrow terminals where the SARIF editor pane is under 90 inner
+/// columns (e.g. default 150-column layout with Explorer and Outline open),
+/// the details/preview pane stacks below the result list instead of vanishing;
+/// when the viewport is also too short to fit both panes, Space and `d` report
+/// why and the footer drops those entries.
+#[test]
+fn sarif_details_and_preview_stack_below_list_on_narrow_panes() {
+    let (tmp, log) = sarif_fixture();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&log).unwrap();
+    // Move selection off the group header onto the first result entry.
+    app.handle_sarif_key(key(KeyCode::Down, KeyModifiers::NONE));
+
+    // At 100×36 with Explorer open the SARIF inner width is well below 90,
+    // so the details pane must stack vertically below the list.
+    let screen = draw_screen(&mut app, 100, 36);
+    {
+        let view = app.editor.sarif.as_ref().unwrap();
+        assert!(
+            view.list_width < 90,
+            "test must exercise the narrow (<90 cols) path, got {}",
+            view.list_width
+        );
+        assert!(
+            view.details_visible && view.details_rows_visible > 0,
+            "stacked details pane should be visible at 100x36"
+        );
+    }
+    assert!(
+        screen.contains("Info") && screen.contains("Steps"),
+        "details tab strip missing on narrow pane:\n{screen}"
+    );
+    assert!(
+        screen.contains("Space preview"),
+        "footer should keep Space preview when stacked pane fits:\n{screen}"
+    );
+
+    // Space opens the source preview in the stacked pane.
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.refresh_sarif_preview();
+    let preview_screen = draw_screen(&mut app, 100, 36);
+    assert!(
+        preview_screen.contains("Preview ·"),
+        "Space preview should render inside the stacked pane:\n{preview_screen}"
+    );
+    // Close preview before shrinking.
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.refresh_sarif_preview();
+
+    // When both narrow (<90 inner cols) AND very short (body_h < 9), the
+    // details pane cannot fit: hide it from the footer and explain on Space/d.
+    let tiny = draw_screen(&mut app, 100, 11);
+    assert!(
+        !app.editor.sarif.as_ref().unwrap().details_visible,
+        "details pane should hide on a very short narrow pane"
+    );
+    assert!(
+        !tiny.contains("Space preview"),
+        "footer must omit Space preview when details pane cannot fit:\n{tiny}"
+    );
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(
+        app.status.contains("Ctrl+B"),
+        "Space on hidden details pane should explain why, got: {}",
+        app.status
+    );
+    assert!(
+        !app.editor.sarif.as_ref().unwrap().previewing,
+        "Space must not silently enable preview when hidden"
+    );
+    app.status.clear();
+    app.handle_sarif_key(key(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(
+        app.status.contains("Ctrl+B"),
+        "d on hidden details pane should explain why, got: {}",
+        app.status
+    );
+}
+
+#[test]
+fn sarif_short_stacked_preview_keeps_target_line_and_run_tab_keeps_full_height() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let mut source = String::new();
+    for i in 1..=30 {
+        if i == 20 {
+            source.push_str("    let target_marker_line_20 = query(user_input);\n");
+        } else {
+            source.push_str(&format!("    let filler_line_{i} = {i};\n"));
+        }
+    }
+    std::fs::write(tmp.path().join("src/a.rs"), source).unwrap();
+    let log = tmp.path().join("deep.sarif");
+    std::fs::write(
+        &log,
+        r#"{"version":"2.1.0","runs":[{
+          "tool":{"driver":{"name":"CodeQL","semanticVersion":"2.19.3","informationUri":"https://codeql.github.com"}},
+          "invocations":[{"commandLine":"codeql database analyze db","executionSuccessful":true,"exitCode":0,
+            "startTimeUtc":"2026-09-24T10:00:00Z","endTimeUtc":"2026-09-24T10:03:12Z",
+            "toolExecutionNotifications":[{"level":"warning","message":{"text":"Skipped vendor/huge.js: too large"}}]}],
+          "results":[{"ruleId":"R1","level":"error","message":{"text":"Tainted sink on line 20."},
+            "locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.rs"},"region":{"startLine":20,"startColumn":5}}}]}]}]}"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_terminal = false;
+    app.editor.open(&log).unwrap();
+    app.handle_sarif_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_sarif_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.refresh_sarif_preview();
+
+    // At 100x19 (terminal hidden, Explorer open -> narrow <90 cols), the
+    // stacked preview pane is ~6 rows tall (<= 8 source lines), which used to
+    // show lines 12-19 and hide target line 20.
+    let preview_screen = draw_screen(&mut app, 100, 19);
+    let details_rows = app.editor.sarif.as_ref().unwrap().details_rows_visible;
+    assert!(
+        (2..=9).contains(&details_rows),
+        "test must exercise a short stacked preview pane, got {details_rows} rows"
+    );
+    assert!(
+        preview_screen.contains("target_marker_line_20"),
+        "stacked preview must center on and display the reported target line 20:\n{preview_screen}"
+    );
+
+    // On a narrow 100x16 viewport, the Run tab must retain full body height so
+    // analyzer notifications (line 6+) stay visible instead of getting halved.
+    for _ in 0..3 {
+        app.handle_sarif_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        app.editor.sarif.as_ref().unwrap().tab,
+        crate::sarif::view::Tab::Run
+    );
+    let run_screen = draw_screen(&mut app, 100, 16);
+    assert!(
+        run_screen.contains("Skipped vendor/huge.js: too large"),
+        "Run tab must keep full body height on narrow viewports:\n{run_screen}"
+    );
 }

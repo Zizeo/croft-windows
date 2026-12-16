@@ -3,7 +3,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Widget},
 };
 
 #[derive(Clone, Copy)]
@@ -119,6 +119,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ShortcutEntry {
                 keys: "Cmd/Ctrl+K Cmd/Ctrl+T",
                 description: "Pick a color theme",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd/Ctrl+K Shift+J",
+                description: "User Menu: your own commands from menu.json",
                 handler: "",
             },
             ShortcutEntry {
@@ -432,6 +437,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Cmd/Ctrl+K Shift+K",
+                description: "Toggle multi-cursor persistence (keep every caret through arrows and Enter)",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd/Ctrl+D",
                 description: "Add Selection to Next Find Match (multi-cursor on repeats)",
                 handler: "is_select_next_occurrence_key",
@@ -455,6 +465,36 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: "Shift+Alt+A",
                 description: "Toggle block comment around the selection",
                 handler: "is_toggle_block_comment_key",
+            },
+            ShortcutEntry {
+                keys: "Alt+a",
+                description: "Align Cursors: pad every caret's selection into one column",
+                handler: "is_align_cursors_key",
+            },
+            ShortcutEntry {
+                keys: "Alt+f",
+                description: "Align Cursors (Pad Front): right-align every caret's selection",
+                handler: "is_align_cursors_pad_front_key",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Alt+a",
+                description: "Align Cursors Using Tabs: align every caret's selection with tabs",
+                handler: "is_align_cursors_using_tabs_key",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Alt+u",
+                description: "Align Cursors Using Indentation Settings: align with spaces or tabs per the file's indent",
+                handler: "is_align_cursors_using_auto_key",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Alt+l",
+                description: "Align Line Last Cursors: line up the end of every affected line",
+                handler: "is_align_line_last_cursors_key",
+            },
+            ShortcutEntry {
+                keys: "Alt+x",
+                description: "Run the selection, or the caret's line, in the terminal pane",
+                handler: "is_run_selected_text_key",
             },
             ShortcutEntry {
                 keys: "Alt+Z",
@@ -492,7 +532,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_quick_fix_key",
             },
             ShortcutEntry {
-                keys: "Cmd/Ctrl+C",
+                keys: "Cmd/Ctrl+C / Ctrl+Insert",
                 description: "Copy the selection (native system clipboard; OSC 52 fallback on remote)",
                 handler: "is_editor_copy_key",
             },
@@ -512,7 +552,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_editor_cut_key",
             },
             ShortcutEntry {
-                keys: "Cmd/Ctrl+V",
+                keys: "Cmd/Ctrl+V / Shift+Insert",
                 description: "Paste at the cursor",
                 handler: "is_editor_paste_key",
             },
@@ -729,6 +769,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ShortcutEntry {
                 keys: "Cmd/Ctrl+K Cmd/Ctrl+M",
                 description: "Bookmarks: list every bookmark",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd/Ctrl+K Shift+B",
+                description: "Bookmarks: list every bookmark, closed files too",
                 handler: "",
             },
             ShortcutEntry {
@@ -1412,8 +1457,8 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
-                keys: "F7 / Shift+F7 in a diff",
-                description: "Jump to the next / previous change hunk",
+                keys: "F7 / Shift+F7",
+                description: "Next / previous change hunk in a diff, or merge conflict in a conflicted file",
                 handler: "",
             },
         ],
@@ -1452,6 +1497,14 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
 
 #[derive(Default)]
 pub struct ShortcutsModal {
+    /// Words typed after `/` (or Ctrl+F): an entry stays when every word
+    /// occurs in its keys, description or group title, case-insensitively.
+    pub filter: String,
+    /// Caret inside `filter` as a char index; `None` follows the end (#2009).
+    filter_caret: Option<usize>,
+    /// True while the filter takes typed characters; false once Enter
+    /// committed it (or before it was opened), when the scroll keys work.
+    pub editing: bool,
     pub scroll: u16,
     pub last_inner_height: u16,
     pub last_content_height: u16,
@@ -1459,6 +1512,77 @@ pub struct ShortcutsModal {
 }
 
 impl ShortcutsModal {
+    /// Whether an entry of `group` passes the filter.
+    fn entry_matches(&self, group: &ShortcutGroup, entry: &ShortcutEntry) -> bool {
+        let words: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        if words.is_empty() {
+            return true;
+        }
+        let hay = format!("{} {} {}", group.title, entry.keys, entry.description).to_lowercase();
+        words.iter().all(|w| hay.contains(w))
+    }
+
+    /// How many entries pass the filter.
+    pub fn match_count(&self) -> usize {
+        SHORTCUT_GROUPS
+            .iter()
+            .map(|g| {
+                g.entries
+                    .iter()
+                    .filter(|e| self.entry_matches(g, e))
+                    .count()
+            })
+            .sum()
+    }
+
+    pub fn filter_caret(&self) -> usize {
+        crate::widgets::line_edit::opt_caret(&self.filter, self.filter_caret)
+    }
+
+    pub fn move_filter_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        crate::widgets::line_edit::walk_opt(&self.filter, &mut self.filter_caret, step);
+    }
+
+    /// Insert `s` at the filter caret in a single edit; resets scroll when changed.
+    pub fn type_filter_text(&mut self, s: &str) {
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::insert_at(t, at, s)
+        }) {
+            self.scroll = 0;
+        }
+    }
+
+    pub fn type_filter_char(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.type_filter_text(c.encode_utf8(&mut buf));
+    }
+
+    pub fn backspace_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::delete_before(t, at, word)
+        }) {
+            self.scroll = 0;
+        }
+    }
+
+    pub fn delete_filter(&mut self, word: bool) {
+        if crate::widgets::line_edit::edit_opt(&mut self.filter, &mut self.filter_caret, |t, at| {
+            crate::widgets::line_edit::delete_at(t, at, word)
+        }) {
+            self.scroll = 0;
+        }
+    }
+
+    pub fn set_filter(&mut self, filter: String) {
+        self.filter = filter;
+        self.filter_caret = None;
+        self.scroll = 0;
+    }
+
     pub fn lines(&self, theme: crate::theme::Theme) -> Vec<Line<'static>> {
         let mut out: Vec<Line<'static>> = Vec::new();
         // A `surfaces` theme sets the sheet in its type ramp: group titles
@@ -1481,19 +1605,93 @@ impl ShortcutsModal {
                 Style::default().fg(theme.ui(Color::Rgb(0xd0, 0xd0, 0xd0))),
             ),
         };
-        for (i, group) in SHORTCUT_GROUPS.iter().enumerate() {
-            if i > 0 {
+        let mut shown = 0;
+        for group in SHORTCUT_GROUPS.iter() {
+            let entries: Vec<&ShortcutEntry> = group
+                .entries
+                .iter()
+                .filter(|e| self.entry_matches(group, e))
+                .collect();
+            if entries.is_empty() {
+                continue;
+            }
+            if shown > 0 {
                 out.push(Line::from(""));
             }
+            shown += 1;
             out.push(Line::from(Span::styled(group.title, title)));
             out.push(Line::from(Span::styled(
                 "─".repeat(group.title.chars().count()),
                 rule,
             )));
-            for entry in group.entries {
+            for entry in entries {
                 out.push(Line::from(vec![
                     Span::styled(format!("  {:<32} ", entry.keys), keys),
                     Span::styled(entry.description, what),
+                ]));
+            }
+        }
+        if shown == 0 {
+            out.push(Line::from(Span::styled("  No shortcuts match", what)));
+        }
+        out
+    }
+
+    /// The rows as drawn at `width` cells: like [`lines`](Self::lines), but a
+    /// description too long for its row wraps inside its own column, under
+    /// the description's first character, not back to the left edge.
+    pub fn wrapped_lines(&self, theme: crate::theme::Theme, width: u16) -> Vec<Line<'static>> {
+        let width = usize::from(width);
+        let mut out = Vec::new();
+        for line in self.lines(theme) {
+            // An entry row is [keys span, description span]; titles, rules and
+            // blanks have one span or none and need no wrapping.
+            let [keys, desc] = line.spans.as_slice() else {
+                // A title, rule or blank: wrapped only when it is wider than
+                // the modal, in its own style.
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                if text.chars().count() <= width {
+                    out.push(line);
+                } else {
+                    let style = line.spans.first().map(|s| s.style).unwrap_or_default();
+                    for row in wrap_words(text.trim_start(), width.max(1)) {
+                        out.push(Line::from(Span::styled(row, style)));
+                    }
+                }
+                continue;
+            };
+            let indent = keys.content.chars().count();
+            let room = width.saturating_sub(indent);
+            if room < MIN_DESCRIPTION_COLUMN {
+                // Too narrow for two columns: the keys on a row of their own
+                // and the description wrapped at full width under them, so
+                // no description is ever cut off.
+                let keys_text = keys.content.trim_end();
+                for row in wrap_words(keys_text.trim_start(), width.saturating_sub(2).max(1)) {
+                    out.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(row, keys.style),
+                    ]));
+                }
+                for row in wrap_words(&desc.content, width.saturating_sub(4).max(1)) {
+                    out.push(Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(row, desc.style),
+                    ]));
+                }
+                continue;
+            }
+            let rows = wrap_words(&desc.content, room);
+            let mut rows = rows.into_iter();
+            let first = rows.next().unwrap_or_default();
+            out.push(Line::from(vec![
+                keys.clone(),
+                Span::styled(first, desc.style),
+            ]));
+            for row in rows {
+                out.push(Line::from(vec![
+                    Span::raw(" ".repeat(indent)),
+                    Span::styled(row, desc.style),
                 ]));
             }
         }
@@ -1507,9 +1705,19 @@ impl ShortcutsModal {
     pub fn spoken_row(&self) -> Option<String> {
         let top = usize::from(self.scroll);
         let mut line = 0usize;
-        for (i, group) in SHORTCUT_GROUPS.iter().enumerate() {
-            line += usize::from(i > 0) + 2;
-            for entry in group.entries {
+        let mut shown = 0usize;
+        for group in SHORTCUT_GROUPS.iter() {
+            let mut entries = group
+                .entries
+                .iter()
+                .filter(|e| self.entry_matches(group, e))
+                .peekable();
+            if entries.peek().is_none() {
+                continue;
+            }
+            line += usize::from(shown > 0) + 2;
+            shown += 1;
+            for entry in entries {
                 if line >= top {
                     return Some(format!(
                         "{}: {}, {}",
@@ -1546,6 +1754,62 @@ impl ShortcutsModal {
     }
 }
 
+/// The narrowest description column worth drawing beside the keys; below it
+/// an entry stacks its description under its keys at full width.
+const MIN_DESCRIPTION_COLUMN: usize = 20;
+
+/// Greedy word wrap to `room` display cells. A word longer than a row is
+/// split at the row edge.
+fn wrap_words(text: &str, room: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    let mut rows: Vec<String> = Vec::new();
+    let mut row = String::new();
+    let mut row_w = 0;
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        let mut word = word;
+        loop {
+            let w = word.width();
+            let sep = usize::from(row_w > 0);
+            if row_w + sep + w <= room {
+                if sep == 1 {
+                    row.push(' ');
+                }
+                row.push_str(word);
+                row_w += sep + w;
+                break;
+            }
+            if row_w > 0 {
+                rows.push(std::mem::take(&mut row));
+                row_w = 0;
+                continue;
+            }
+            // A word wider than the whole row: cut it at the edge.
+            let mut cut = 0;
+            let mut cells = 0;
+            for (i, c) in word.char_indices() {
+                let cw = c.width().unwrap_or(0);
+                if cells + cw > room {
+                    break;
+                }
+                cells += cw;
+                cut = i + c.len_utf8();
+            }
+            if cut == 0 {
+                cut = word.chars().next().map_or(word.len(), char::len_utf8);
+            }
+            rows.push(word[..cut].to_string());
+            word = &word[cut..];
+            if word.is_empty() {
+                break;
+            }
+        }
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 pub fn render_shortcuts_modal(
     modal: &mut ShortcutsModal,
     area: Rect,
@@ -1567,8 +1831,24 @@ pub fn render_shortcuts_modal(
     modal.last_rect = rect;
 
     Widget::render(Clear, rect, buf);
+    let title_text = if modal.editing {
+        let at = crate::widgets::line_edit::byte_of(&modal.filter, modal.filter_caret());
+        format!(
+            " Shortcuts — filter: {}\u{258f}{}  (Enter keeps, Esc clears) ",
+            &modal.filter[..at],
+            &modal.filter[at..],
+        )
+    } else if !modal.filter.is_empty() {
+        format!(
+            " Shortcuts — filter: {} ({} found) — / edits, Esc clears ",
+            modal.filter,
+            modal.match_count()
+        )
+    } else {
+        " Shortcuts — / to search, Esc/q to close, ↑/↓ PgUp/PgDn Home/End to scroll ".to_string()
+    };
     let title = Span::styled(
-        " Shortcuts — Esc/q to close, ↑/↓ PgUp/PgDn Home/End to scroll ",
+        title_text,
         Style::default()
             .fg(theme.ui(Color::Rgb(0xff, 0xff, 0xff)))
             .add_modifier(Modifier::BOLD),
@@ -1588,14 +1868,16 @@ pub fn render_shortcuts_modal(
     // Black theme: gradient border over the solid one, then re-stamp the title.
     if theme.framed_overlays() {
         crate::widgets::surface::paint_overlay_frame(buf, rect, theme);
-        buf.set_span(rect.x + 1, rect.y, &title, title.width() as u16);
+        let max_w = (title.width() as u16).min(rect.width.saturating_sub(2));
+        buf.set_span(rect.x + 1, rect.y, &title, max_w);
     }
 
-    let paragraph = Paragraph::new(modal.lines(theme)).wrap(Wrap { trim: false });
-    // Count the rows AFTER wrapping, not the logical-line count: a description
-    // that wraps onto a second visual row adds a row the scroll ceiling must
-    // account for, otherwise the bottom of the list is unreachable.
-    modal.last_content_height = paragraph.line_count(inner.width) as u16;
+    // Wrapped here, not by the paragraph, so a long description stays in its
+    // own column. The scroll ceiling counts these drawn rows, otherwise the
+    // bottom of the list is unreachable.
+    let rows = modal.wrapped_lines(theme, inner.width);
+    modal.last_content_height = rows.len() as u16;
+    let paragraph = Paragraph::new(rows);
     modal.last_inner_height = inner.height;
     let max_scroll = modal.last_content_height.saturating_sub(inner.height);
     if modal.scroll > max_scroll {
@@ -1607,6 +1889,218 @@ pub fn render_shortcuts_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Cmd/Ctrl` and `Opt/Alt` spellings folded together, modifiers sorted, so
+    /// a palette hint and an F1 row can be compared as chords.
+    fn canonical_chord(chord: &str) -> String {
+        let spelled = chord
+            .to_lowercase()
+            .replace("cmd/ctrl", "cmd")
+            .replace("ctrl/cmd", "cmd")
+            .replace("opt/alt", "alt")
+            .replace("alt/opt", "alt")
+            .replace("\u{2191}", "up")
+            .replace("\u{2193}", "down")
+            .replace("\u{2190}", "left")
+            .replace("\u{2192}", "right")
+            .replace('↑', "up")
+            .replace('↓', "down")
+            .replace('←', "left")
+            .replace('→', "right")
+            .replace(" then ", " ");
+        spelled
+            .split_whitespace()
+            .map(|step| {
+                let mut parts: Vec<String> = step
+                    .split('+')
+                    .map(|p| match p {
+                        "ctrl" | "super" | "control" => "cmd".to_string(),
+                        "opt" | "option" => "alt".to_string(),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                let key = parts.pop().unwrap_or_default();
+                parts.sort();
+                parts.dedup();
+                parts.push(key);
+                parts.join("+")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Expand a compact digit range such as `1..7` in a chord spelling into
+    /// each individual chord so `Cmd/Ctrl+K Cmd/Ctrl+1..7` matches every fold
+    /// level without duplicating rows.
+    fn expand_digit_range(chord: &str) -> Vec<String> {
+        let bytes = chord.as_bytes();
+        for i in 0..bytes.len().saturating_sub(3) {
+            if bytes[i].is_ascii_digit()
+                && bytes[i + 1] == b'.'
+                && bytes[i + 2] == b'.'
+                && bytes[i + 3].is_ascii_digit()
+            {
+                let start = bytes[i] - b'0';
+                let end = bytes[i + 3] - b'0';
+                if start <= end {
+                    return (start..=end)
+                        .map(|d| format!("{}{d}{}", &chord[..i], &chord[i + 4..]))
+                        .collect();
+                }
+            }
+        }
+        vec![chord.to_string()]
+    }
+
+    /// Every chord an F1 row's `keys` spell: `A / B` lists (where `B` borrows
+    /// whatever of `A`'s modifiers and leading steps it leaves out) and digit
+    /// ranges such as `1..7`.
+    fn chords_of(keys: &str) -> Vec<String> {
+        let mut alts = keys.split(" / ");
+        let Some(base) = alts.next() else {
+            return Vec::new();
+        };
+        let base_steps: Vec<&str> = base.split(' ').collect();
+        let base_last = base_steps.last().copied().unwrap_or("");
+        let base_mods = base_last.rfind('+').map_or("", |i| &base_last[..=i]);
+        let mut out: Vec<String> = expand_digit_range(base)
+            .into_iter()
+            .map(|c| canonical_chord(&c))
+            .collect();
+        for alt in alts {
+            let mut steps: Vec<String> = alt.split(' ').map(str::to_string).collect();
+            if let Some(last) = steps.last_mut()
+                && !last.contains('+')
+            {
+                *last = format!("{base_mods}{last}");
+            }
+            let lead = base_steps.len().saturating_sub(steps.len());
+            let mut all: Vec<String> = base_steps[..lead].iter().map(|s| s.to_string()).collect();
+            all.extend(steps);
+            for expanded in expand_digit_range(&all.join(" ")) {
+                out.push(canonical_chord(&expanded));
+            }
+        }
+        out
+    }
+
+    /// Every default chord the command palette shows for a command is on the
+    /// F1 shortcuts panel, so no binding is left for the user to discover by
+    /// accident. Hints that are context rather than a chord ("S in diff") are
+    /// matched by the row's own prose.
+    #[test]
+    fn every_palette_keybinding_hint_is_listed_in_the_shortcuts_panel() {
+        let listed: std::collections::HashSet<String> = SHORTCUT_GROUPS
+            .iter()
+            .flat_map(|g| g.entries.iter())
+            .flat_map(|e| chords_of(e.keys))
+            .collect();
+        let missing: Vec<String> = crate::widgets::command_palette::ALL_COMMANDS
+            .iter()
+            .map(|c| (c, c.keybinding_hint()))
+            .filter(|(_, h)| !h.is_empty() && !h.contains(" in "))
+            .filter(|(_, h)| !chords_of(h).iter().any(|c| listed.contains(c)))
+            .map(|(c, h)| format!("{c:?}: {h}"))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "these palette key hints are not on the F1 panel (add a ShortcutEntry):\n  {}",
+            missing.join("\n  ")
+        );
+    }
+
+    #[test]
+    fn a_long_description_wraps_inside_its_own_column() {
+        let theme = crate::theme::Theme::default();
+        let modal = ShortcutsModal::default();
+        let rows = modal.wrapped_lines(theme, 60);
+        let flat = |l: &Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        // The description column of the entry above (wider key names push it
+        // right, so it is not one constant).
+        let mut indent = 0;
+        let mut wrapped = 0;
+        for (i, row) in rows.iter().enumerate() {
+            let text = flat(row);
+            assert!(text.chars().count() <= 60, "row {i} fits: {text:?}");
+            // A continuation row is blank in the keys column.
+            if row.spans.len() == 2 && !row.spans[0].content.trim().is_empty() {
+                indent = row.spans[0].content.chars().count();
+            } else if row.spans.len() == 2
+                && row.spans[0].content.trim().is_empty()
+                && row.spans[0].content.chars().count() > 4
+                && i > 0
+            {
+                wrapped += 1;
+                assert_eq!(row.spans[0].content.chars().count(), indent, "{text:?}");
+            }
+        }
+        assert!(wrapped > 0, "some description is long enough to wrap");
+        // Nothing is lost: every description's words survive in order.
+        for group in SHORTCUT_GROUPS {
+            for e in group.entries {
+                let joined = rows.iter().map(flat).collect::<Vec<_>>().join("\n");
+                let first = e.description.split(' ').next().unwrap();
+                assert!(joined.contains(first), "{}", e.description);
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_modal_stacks_each_description_under_its_keys_without_cutting_any() {
+        let theme = crate::theme::Theme::default();
+        let modal = ShortcutsModal::default();
+        let flat = |l: &Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        for width in [20u16, 30, 38, 46] {
+            let rows: Vec<String> = modal.wrapped_lines(theme, width).iter().map(flat).collect();
+            for r in &rows {
+                assert!(r.chars().count() <= usize::from(width), "w{width}: {r:?}");
+            }
+            // Every description survives whole: its words appear in order
+            // across the rows that follow its keys.
+            let words: String = rows
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            for group in SHORTCUT_GROUPS {
+                for e in group.entries {
+                    let want = e
+                        .description
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    // Wrapping may split a very long word, so compare per word.
+                    for w in e
+                        .description
+                        .split_whitespace()
+                        .filter(|w| w.chars().count() < 12)
+                    {
+                        assert!(words.contains(w), "w{width}: {w:?} of {want:?} is cut");
+                    }
+                }
+            }
+        }
+        // At 46 cells most entries stack: keys row, then the description row.
+        let rows = modal.wrapped_lines(theme, 46);
+        assert!(rows.iter().any(|r| flat(r).starts_with("    ")));
+    }
+
+    #[test]
+    fn wrap_words_breaks_on_spaces_and_cuts_a_word_wider_than_the_row() {
+        assert_eq!(wrap_words("aa bb cc", 5), ["aa bb", "cc"]);
+        assert_eq!(wrap_words("abcdefgh", 3), ["abc", "def", "gh"]);
+        assert_eq!(wrap_words("", 5), [""]);
+    }
 
     #[test]
     fn shortcut_groups_cover_every_pane_the_user_can_focus() {
@@ -1666,6 +2160,7 @@ mod tests {
             last_inner_height: 10,
             last_content_height: 25,
             last_rect: Rect::default(),
+            ..Default::default()
         };
         modal.scroll_down(100);
         assert_eq!(
@@ -1681,6 +2176,7 @@ mod tests {
             last_inner_height: 10,
             last_content_height: 25,
             last_rect: Rect::default(),
+            ..Default::default()
         };
         modal.scroll_up(100);
         assert_eq!(modal.scroll, 0);
@@ -1710,6 +2206,7 @@ mod tests {
             last_inner_height: 8,
             last_content_height: 30,
             last_rect: Rect::default(),
+            ..Default::default()
         };
         modal.scroll_to_bottom();
         assert_eq!(modal.scroll, 22);
@@ -1756,5 +2253,89 @@ mod tests {
             "after scroll_to_bottom the final entry '{}' must be visible; wrapped rows are not counted in the scroll ceiling so the bottom of the list is unreachable\n--- rendered ---\n{text}",
             last_entry.description
         );
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn flat(m: &ShortcutsModal, w: u16) -> String {
+        m.wrapped_lines(crate::theme::Theme::default(), w)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Every word must occur (keys, description or group title, any case);
+    /// groups with no match disappear; no match says so.
+    #[test]
+    fn the_filter_keeps_matching_entries_and_drops_empty_groups() {
+        let mut m = ShortcutsModal::default();
+        let all = m.match_count();
+        assert!(all > 20);
+        m.set_filter("TERMINAL".into());
+        let some = m.match_count();
+        assert!(0 < some && some < all);
+        let text = flat(&m, 100);
+        assert!(text.to_lowercase().contains("terminal"));
+        let groups = text
+            .lines()
+            .filter(|l| l.chars().all(|c| c == '─') && !l.is_empty())
+            .count();
+        assert!(groups < SHORTCUT_GROUPS.len(), "empty groups are dropped");
+        m.set_filter("terminal zzzzqqq".into());
+        assert_eq!(m.match_count(), 0);
+        assert!(flat(&m, 100).contains("No shortcuts match"));
+        m.set_filter(String::new());
+        assert_eq!(m.match_count(), all);
+    }
+
+    #[test]
+    fn spoken_row_respects_active_filter() {
+        let mut m = ShortcutsModal::default();
+        m.set_filter("TERMINAL".into());
+        let spoken = m.spoken_row().expect("a matching terminal shortcut exists");
+        assert!(
+            spoken.to_lowercase().contains("terminal"),
+            "spoken_row must read a filtered match, got {spoken:?}"
+        );
+        m.set_filter("terminal zzzzqqq".into());
+        assert_eq!(
+            m.spoken_row(),
+            None,
+            "spoken_row returns None when no shortcuts match"
+        );
+    }
+
+    #[test]
+    fn long_filter_title_clamps_inside_framed_overlay_border() {
+        let mut m = ShortcutsModal {
+            editing: true,
+            ..Default::default()
+        };
+        m.set_filter("x".repeat(120));
+        let area = Rect::new(0, 0, 50, 16);
+        let mut buf = Buffer::empty(area);
+        render_shortcuts_modal(&mut m, area, &mut buf, crate::theme::Theme::BLACK);
+        let r = m.last_rect;
+        assert_ne!(
+            buf[(r.x + r.width - 1, r.y)].symbol(),
+            "x",
+            "title must not overwrite the right corner border"
+        );
+        if r.x + r.width < area.width {
+            assert_eq!(
+                buf[(r.x + r.width, r.y)].symbol(),
+                " ",
+                "title must not spill outside the modal rect"
+            );
+        }
     }
 }

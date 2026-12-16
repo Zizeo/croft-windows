@@ -75,9 +75,19 @@ pub(crate) use identity::client_name;
 #[cfg(unix)]
 use identity::*;
 #[cfg(unix)]
+pub use launch::attach_existing;
+#[cfg(unix)]
 pub use launch::attach_or_create;
+#[cfg(unix)]
+pub use launch::attach_or_create_ephemeral;
 #[cfg(all(unix, test))]
 use launch::*;
+#[cfg(all(unix, test))]
+use outbox::CLIENT_QUEUE_LIMIT;
+#[cfg(unix)]
+pub(crate) use outbox::shutdown_now;
+#[cfg(unix)]
+pub(crate) use outbox::spawn_writer;
 #[cfg(unix)]
 use outbox::*;
 #[cfg(any(unix, test))]
@@ -94,23 +104,39 @@ pub use protocol::encode_control_frame;
 use protocol::*;
 #[cfg(unix)]
 use pty::*;
+#[cfg(unix)]
+pub use roster::effective_winsize;
 #[cfg(any(unix, test))]
 pub use roster::min_winsize;
 pub use roster::session_version;
 pub use roster::sole_detach_target;
 pub use roster::stale_client_notice;
 pub use roster::stale_client_notice_on_change;
+#[cfg(unix)]
 use roster::*;
 #[cfg(unix)]
-pub use server::serve;
+pub use server::serve_with_options;
 #[cfg(all(unix, test))]
 pub(crate) use server::serve_with_token;
 #[cfg(unix)]
 use server::*;
+pub use sidecars::AgentBadge;
+pub use sidecars::InstanceMeta;
+#[cfg(unix)]
+pub use sidecars::instance_meta_path;
+#[cfg(unix)]
+pub use sidecars::owner_token_path;
+#[cfg(unix)]
+pub use sidecars::presence_path;
 pub use sidecars::read_host_version;
+#[cfg(unix)]
+pub use sidecars::read_instance_meta;
+#[cfg(unix)]
+pub use sidecars::read_owner_token;
 pub use sidecars::read_presence;
 #[cfg(unix)]
 pub use sidecars::stale_marker_path;
+pub use sidecars::write_instance_meta;
 #[cfg(unix)]
 use sidecars::*;
 #[cfg(unix)]
@@ -138,7 +164,7 @@ struct HandoffFds {
 /// dead and its queue dropped; the writer thread then exits and the client
 /// thread deregisters it, exactly as for a peer that closed the connection.
 #[cfg(unix)]
-struct Outbox {
+pub(crate) struct Outbox {
     queue: Mutex<OutboxState>,
     wake: std::sync::Condvar,
 }
@@ -192,6 +218,18 @@ struct Client {
     /// when the client did not supply one. Used to evict this client's own
     /// stale registration on reconnect (#229).
     client_id: String,
+    /// Silent internal observer: receives PTY bytes without appearing in
+    /// `Presence`, holding control, or contributing to PTY sizing.
+    silent: bool,
+    /// Authenticated as the session owner via [`Control::OwnerClaim`].
+    owner: bool,
+    /// When true, this client drives the PTY dimensions directly instead of
+    /// participating in `min_winsize`.
+    active_size: bool,
+    /// Set by `kick` (e.g. in-app `SessionDetach`) so disconnecting an
+    /// ephemeral host's last local client via an explicit detach preserves
+    /// the session rather than terminating it.
+    deliberately_disconnected: bool,
 }
 
 #[cfg(unix)]
@@ -201,10 +239,23 @@ struct Host {
     pty_input: Mutex<Box<dyn Write + Send>>,
     master: Mutex<MasterHandle>,
     last_size: Mutex<(u16, u16)>,
+    /// Serializes target selection, PTY resize, and ordered `PtySize` enqueue
+    /// so concurrent resize events never apply stale targets or publish out of
+    /// order. Never held across reentrant `broadcast` calls.
+    resize_lock: Mutex<()>,
     socket: PathBuf,
     /// Shared secret for the inner croft's privileged control channel,
     /// exported to the inner command as CROFT_SESSION_TOKEN.
     token: String,
+    /// Distinct owner secret written to `<socket>.owner` (mode `0600`) for
+    /// [`Control::OwnerClaim`] without handing out `Control::Inner`.
+    owner_token: String,
+    /// PID of the inner croft child, used to terminate cleanly on owner
+    /// [`Control::Kill`] or when an ephemeral window closes.
+    child_pid: Option<u32>,
+    /// When true (plain auto-hosted `croft`), closing the last local terminal
+    /// window without an explicit `Control::Detach` ends the inner croft.
+    ephemeral: bool,
     /// Authenticated privileged channels (the inner croft); they receive
     /// typing attribution, never PTY bytes or presence frames.
     privileged: Mutex<Vec<Arc<Mutex<UnixStream>>>>,
@@ -242,6 +293,8 @@ pub struct InnerChannel {
     /// authenticated to is gone (killed, or swapped to a successor image,
     /// #238). The app revives a dead channel by connecting again.
     dead: bool,
+    /// The session socket this channel is connected to.
+    pub socket: PathBuf,
     /// The presence sidecar this session's host maintains.
     pub presence: PathBuf,
     /// The host's stale-image marker (#238): present once the host noticed
@@ -253,13 +306,20 @@ pub struct InnerChannel {
 }
 
 #[cfg(not(unix))]
-pub fn serve(_socket: &Path, _workspace: Option<&Path>, _inner: &[String]) -> Result<i32> {
+#[allow(dead_code)]
+pub fn serve_with_options(
+    _socket: &Path,
+    _workspace: Option<&Path>,
+    _inner: &[String],
+    _ephemeral: bool,
+) -> Result<i32> {
     anyhow::bail!(
         "session-host is not supported on native Windows; run croft in WSL2 for persistent sessions"
     )
 }
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 pub fn attach_or_create(
     _socket: &Path,
     _workspace: Option<&Path>,
@@ -271,8 +331,29 @@ pub fn attach_or_create(
 }
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
+pub fn attach_or_create_ephemeral(
+    _socket: &Path,
+    _workspace: Option<&Path>,
+    _inner: &[String],
+) -> Result<i32> {
+    anyhow::bail!(
+        "session-host is not supported on native Windows; run croft in WSL2 for persistent sessions"
+    )
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+pub fn attach_existing(_socket: &Path) -> Result<i32> {
+    anyhow::bail!(
+        "session-host is not supported on native Windows; run croft in WSL2 for persistent sessions"
+    )
+}
+
+#[cfg(not(unix))]
 #[derive(Debug)]
 pub struct InnerChannel {
+    pub socket: PathBuf,
     pub presence: PathBuf,
     pub stale_marker: PathBuf,
     pub host_version: PathBuf,

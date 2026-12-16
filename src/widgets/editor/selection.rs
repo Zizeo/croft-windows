@@ -167,6 +167,12 @@ impl Editor {
         if self.linked_ranges.len() < 2 || self.edit_seq == self.linked_seq {
             return false;
         }
+        // Multi-cursor edits (such as pressing Ctrl+D twice to select both
+        // tags) already edit every occurrence themselves.
+        if !self.carets.is_empty() {
+            self.clear_linked_ranges();
+            return false;
+        }
         // A single edit advances the seq exactly once; a missed frame
         // (paste burst, undo, reload) is not safely replayable.
         if self.edit_seq != self.linked_seq.wrapping_add(1) {
@@ -201,6 +207,16 @@ impl Editor {
             self.clear_linked_ranges();
             return false;
         };
+        // A selection replacement or selection delete is only safe to mirror
+        // when the entire replaced selection lay inside that same linked range
+        // (#1077): selecting `<div` or `div ` crossed a delimiter boundary.
+        if let Some(((sr, sc), (er, ec))) = self.last_edit_selection {
+            let r = self.linked_ranges[i];
+            if sr != r.row || er != r.row || sc < r.start || ec > r.start + r.len {
+                self.clear_linked_ranges();
+                return false;
+            }
+        }
         let new_len = self.linked_ranges[i].len as isize + delta;
         if new_len < 0 {
             self.clear_linked_ranges();
@@ -239,18 +255,66 @@ impl Editor {
             let r = &self.linked_ranges[j];
             (r.row, std::cmp::Reverse(r.start))
         });
+        let mut cursor_shift: isize = 0;
+        // Pending stops after `sess.anchor + sess.cur_len` still sit in
+        // pre-source-edit coordinates until `snippet_next()` adds the source
+        // edit's cumulative growth. Capture that deferred shift once before
+        // mirroring siblings (it stays invariant when both `cursor_col` and
+        // `sess.anchor.1` shift together) so boundary checks compare in the
+        // same live-buffer coordinates (#1077).
+        let deferred_source_shift = self.snippet.as_ref().map_or(0, |sess| {
+            if self.cursor_row == sess.anchor.0 {
+                (self.cursor_col as isize - sess.anchor.1 as isize) - sess.cur_len as isize
+            } else {
+                0
+            }
+        });
         for j in order {
             let r = self.linked_ranges[j];
             // Siblings after the edit on the edited row already shifted.
-            let start = if r.row == erow && r.start > ecol {
+            let start = if r.row == erow && r.start > src.start {
                 (r.start as isize + delta).max(0) as usize
             } else {
                 r.start
             };
+            let sibling_delta = new_len as isize - r.len as isize;
+            // Siblings before the edit on the same row move the edited range
+            // (and the caret inside it) when their length changes (#1077).
+            if r.row == erow && r.start < src.start {
+                cursor_shift += sibling_delta;
+            }
+            let old_end = start + r.len;
             let line = &mut self.lines[r.row];
             let from = char_byte(line, start);
-            let to = char_byte(line, start + r.len);
+            let to = char_byte(line, old_end);
             line.replace_range(from..to, &text);
+            // Rebase active snippet stops/anchor after this mirrored sibling so
+            // Tab jumps stay aligned when a snippet placeholder is linked-edited
+            // (without double-counting the source edit that `snippet_next` tracks).
+            if sibling_delta != 0
+                && let Some(sess) = self.snippet.as_mut()
+            {
+                let anchor_row = sess.anchor.0;
+                let anchor_end = sess.anchor.1 + sess.cur_len;
+                if sess.anchor.0 == r.row && sess.anchor.1 >= old_end {
+                    sess.anchor.1 = (sess.anchor.1 as isize + sibling_delta).max(0) as usize;
+                }
+                for s in sess.stops.iter_mut() {
+                    if s.0 == r.row {
+                        let live_col = if s.0 == anchor_row && s.1 >= anchor_end {
+                            (s.1 as isize + deferred_source_shift).max(0) as usize
+                        } else {
+                            s.1
+                        };
+                        if live_col >= old_end {
+                            s.1 = (s.1 as isize + sibling_delta).max(0) as usize;
+                        }
+                    }
+                }
+            }
+        }
+        if cursor_shift != 0 && self.cursor_row == erow {
+            self.cursor_col = (self.cursor_col as isize + cursor_shift).max(0) as usize;
         }
         // Recompute stored positions: every range now has `new_len`; on
         // each row, starts shift by the accumulated growth of preceding
@@ -558,12 +622,14 @@ impl Editor {
     /// editor's char-indexed coordinates.  Returns "" when there's no
     /// selection or the selection is zero-area.
     pub fn selection_text(&self) -> String {
-        let Some(sel) = self.selection else {
-            return String::new();
-        };
-        if !sel.has_area() {
-            return String::new();
+        match self.selection {
+            Some(sel) if sel.has_area() => self.text_of(sel),
+            _ => String::new(),
         }
+    }
+
+    /// The text of one selection, `\n`-joined across rows.
+    fn text_of(&self, sel: EditorSelection) -> String {
         let ((sr, sc), (er, ec)) = sel.normalised();
         if sr == er {
             let line = &self.lines[sr];
@@ -587,6 +653,23 @@ impl Editor {
         let to = char_byte(last, ec);
         out.push_str(&last[..to]);
         out
+    }
+
+    /// Every caret's selected text, in buffer order and one per line: what a
+    /// run hands the terminal when several carets are in play. Empty when no
+    /// caret has an area, so the caller can fall back to the caret's line.
+    pub fn selections_text(&self) -> String {
+        let mut spans: Vec<EditorSelection> = self
+            .caret_selections()
+            .into_iter()
+            .filter(|sel| sel.has_area())
+            .collect();
+        spans.sort_by_key(|sel| sel.normalised().0);
+        spans
+            .iter()
+            .map(|&sel| self.text_of(sel))
+            .collect::<Vec<String>>()
+            .join("\n")
     }
 
     /// The literal text to light up as "other occurrences" of the current
@@ -636,6 +719,17 @@ impl Editor {
     /// recompute highlights — used by other public mutators that have
     /// already snapshotted state and will recompute themselves.
     pub(super) fn delete_selection_inner(&mut self) -> bool {
+        if !self.delete_selection_raw() {
+            return false;
+        }
+        self.mark_buffer_changed();
+        true
+    }
+
+    /// Delete the active selection without bumping `edit_seq` — used by
+    /// `insert_char`, which immediately inserts a character and marks the
+    /// combined replacement as a single logical edit (#1077).
+    pub(super) fn delete_selection_raw(&mut self) -> bool {
         let Some(sel) = self.selection else {
             return false;
         };
@@ -663,7 +757,6 @@ impl Editor {
         self.cursor_row = sr;
         self.cursor_col = sc;
         self.selection = None;
-        self.mark_buffer_changed();
         true
     }
 
@@ -717,7 +810,7 @@ impl Editor {
             anchor: (r, start),
             head: (r, end),
         });
-        self.last_edit_kind = None;
+        self.end_caret_action();
     }
 
     /// Lines `from` through `to` as one whole-line selection (#1570): from
@@ -766,6 +859,6 @@ impl Editor {
             })
             .collect();
         self.set_selections(&all);
-        self.last_edit_kind = None;
+        self.end_caret_action();
     }
 }

@@ -2,6 +2,7 @@
 //! lenses, folding ranges, and document colours and their presentations.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 /// One inlay hint from a language server (`textDocument/inlayHint`),
 /// normalised off the LSP wire type: the label is already flattened
@@ -98,7 +99,8 @@ pub struct FoldingRangesUpdate {
 
 /// One document color value (#254): the UTF-16 range of the literal and
 /// its decoded RGB (alpha dropped — terminal cells can't blend). The
-/// raw f32 channels ride along for the colorPresentation round trip.
+/// raw f64 channels ride along verbatim for the colorPresentation round trip
+/// (#1082).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColorItem {
     pub line: u32,
@@ -108,7 +110,7 @@ pub struct ColorItem {
     pub red: u8,
     pub green: u8,
     pub blue: u8,
-    pub raw: (f32, f32, f32, f32),
+    pub raw: (f64, f64, f64, f64),
 }
 
 /// A fresh, complete color set for one document; same seq contract as
@@ -193,7 +195,7 @@ impl LspManager {
     pub fn request_color_presentations(
         &mut self,
         path: PathBuf,
-        color: (f32, f32, f32, f32),
+        color: (f64, f64, f64, f64),
         start: (u32, u32),
         end: (u32, u32),
     ) -> u64 {
@@ -252,7 +254,7 @@ impl WorkerState {
                 path.display(),
                 hints.len()
             ));
-            let _ = tx.send(InlayHintsUpdate { path, seq, hints });
+            let _ = tx.send_to_ui(InlayHintsUpdate { path, seq, hints });
         });
     }
 
@@ -297,7 +299,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(DocumentLinksUpdate { path, seq, links });
+            let _ = tx.send_to_ui(DocumentLinksUpdate { path, seq, links });
         });
     }
 
@@ -402,7 +404,7 @@ impl WorkerState {
                     arguments: cmd.arguments.unwrap_or_default(),
                 });
             }
-            let _ = tx.send(CodeLensUpdate {
+            let _ = tx.send_to_ui(CodeLensUpdate {
                 path,
                 seq,
                 lenses: out,
@@ -443,7 +445,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(FoldingRangesUpdate { path, seq, ranges });
+            let _ = tx.send_to_ui(FoldingRangesUpdate { path, seq, ranges });
         });
     }
 
@@ -475,7 +477,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(DocumentColorsUpdate { path, seq, colors });
+            let _ = tx.send_to_ui(DocumentColorsUpdate { path, seq, colors });
         });
     }
 
@@ -484,13 +486,13 @@ impl WorkerState {
         &mut self,
         request_id: u64,
         path: PathBuf,
-        color: (f32, f32, f32, f32),
+        color: (f64, f64, f64, f64),
         start: (u32, u32),
         end: (u32, u32),
         tx: &std_mpsc::Sender<ColorPresentationsResult>,
     ) {
         let empty = |tx: &std_mpsc::Sender<ColorPresentationsResult>| {
-            let _ = tx.send(ColorPresentationsResult {
+            let _ = tx.send_to_ui(ColorPresentationsResult {
                 request_id,
                 presentations: Vec::new(),
             });
@@ -505,7 +507,7 @@ impl WorkerState {
             empty(tx);
             return;
         };
-        let lsp_color = lsp_types::Color {
+        let lsp_color = crate::lsp::client::WireColor {
             red: color.0,
             green: color.1,
             blue: color.2,
@@ -545,7 +547,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(ColorPresentationsResult {
+            let _ = tx.send_to_ui(ColorPresentationsResult {
                 request_id,
                 presentations,
             });
@@ -564,11 +566,11 @@ pub(super) fn color_provider_supported(cap: &Option<lsp_types::ColorProviderCapa
     }
 }
 
-/// Wire → internal color value (#254): 0..=1 f32 channels scaled to u8
-/// for the swatch cell, the raw channels kept for the presentation
-/// round trip.
-pub(super) fn color_item(ci: &lsp_types::ColorInformation) -> ColorItem {
-    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+/// Wire → internal color value (#254, #1082): 0..=1 f64 channels scaled to u8
+/// for the swatch cell, the raw f64 channels kept verbatim for the
+/// presentation round trip.
+pub(super) fn color_item(ci: &crate::lsp::client::WireColorInformation) -> ColorItem {
+    let to8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     ColorItem {
         line: ci.range.start.line,
         character: ci.range.start.character,

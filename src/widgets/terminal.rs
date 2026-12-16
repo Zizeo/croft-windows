@@ -77,6 +77,7 @@ pub use shell_env::parse_shells;
 #[cfg(test)]
 pub(crate) use shell_env::sequence_editor_command;
 use shell_env::*;
+pub use spawn::publish_pane_settings;
 #[cfg(test)]
 use status::*;
 pub use text::FindLine;
@@ -234,6 +235,11 @@ pub struct PtyTerminal {
     /// stays native; large ones stay capped so they can't saturate the
     /// ssh pipe and starve input.
     pty_pending_bytes: Arc<AtomicUsize>,
+    /// Monotonic count of all PTY output bytes read by the reader thread,
+    /// never cleared by `take_dirty`. Lets adaptive pollers (such as port
+    /// scanning) notice terminal activity even when an unrelated redraw
+    /// drained `pty_pending_bytes` first.
+    pty_output_bytes: Arc<std::sync::atomic::AtomicU64>,
     /// Epoch millis of the last PTY output byte, stamped by the reader (#344):
     /// "no output for N seconds" is half of what tells an agent's waiting
     /// from its working.
@@ -487,12 +493,28 @@ pub struct PtyTerminal {
     /// (#357). Written by the reader thread as chunks arrive; bounded by
     /// bytes, so a `yes`-style flood evicts rather than grows.
     rewind: Arc<std::sync::Mutex<crate::rewind::RewindBuffer>>,
+    /// Reusable per-row scratch buffers for `Widget::render` (#2062), so
+    /// redrawing a pane allocates nothing for row text, colmaps, soft-wrap
+    /// joins or trigger spans.
+    render_scratch: RenderScratch,
     /// Test-only capture of every byte written toward the child's stdin.
     #[cfg(test)]
     written_for_test: Arc<std::sync::Mutex<Vec<u8>>>,
     /// Test-only sender into `finished_rx`, as the reader thread holds.
     #[cfg(test)]
     finished_tx_for_test: std::sync::mpsc::Sender<FinishedCommand>,
+}
+
+/// Reusable scratch buffers held by [`PtyTerminal`] for its per-row trigger
+/// and redaction pass during [`Widget::render`].
+#[derive(Default)]
+struct RenderScratch {
+    row_text: String,
+    colmap: Vec<usize>,
+    logical: String,
+    trig_paint: render::TrigRowPaint,
+    hi_spans: Vec<crate::triggers::HighlightSpan>,
+    redact_spans: Vec<crate::triggers::RedactSpan>,
 }
 
 /// One captured inline image at its recording-time anchor, keyed on the
@@ -536,6 +558,8 @@ struct StoredMark {
     /// For `CommandEnd` marks: how long the command ran (CommandStart →
     /// CommandEnd, measured in the reader thread). `None` elsewhere.
     dur: Option<std::time::Duration>,
+    /// Whether this OSC 133 mark authenticated against this pane's per-spawn nonce.
+    authenticated: bool,
 }
 
 /// The command a pane is running, from its `133;C` mark to its `133;D`, as
@@ -554,6 +578,9 @@ struct RunningCommand {
     /// of the screen once a wipe erases that row.
     out_line: i32,
     out_clock: i64,
+    /// True only when both `CommandStart` and the preceding `PromptEnd` (if any)
+    /// authenticated against this pane's per-spawn nonce.
+    authenticated: bool,
 }
 
 /// Where each line a `capture` trigger caught starts in its pane (#1450),
@@ -666,6 +693,7 @@ struct PaneLink {
     #[cfg(windows)]
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     shell_pid: Option<i32>,
+    osc_token: Option<String>,
     backend: PaneBackend,
 }
 

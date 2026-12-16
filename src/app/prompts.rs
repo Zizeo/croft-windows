@@ -285,7 +285,7 @@ impl App {
 
     pub(super) fn close_list_picker(&mut self) {
         // A server question closed without a pick is answered "no action".
-        self.lsp_question = None;
+        self.lsp.question = None;
         if self.list_picker.take().is_some() {
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
@@ -309,8 +309,8 @@ impl App {
         match purpose {
             InputPurpose::GoToLine => {
                 self.close_input_prompt();
-                match value.trim().parse::<usize>() {
-                    Ok(n) if n > 0 => {
+                match parse_line_and_column(&value) {
+                    Some((n, col)) if n > 0 => {
                         // The typed line is 1-based (what the status bar shows);
                         // goto_line_centered takes a 0-based row index. A
                         // selection left behind would be replaced by the next
@@ -328,7 +328,16 @@ impl App {
                         self.focus_pane(Pane::Editor);
                         self.editor.clear_selection();
                         self.editor.goto_line_centered(n - 1);
-                        self.status = format!("Line {n}");
+                        // `line:column` also puts the caret on the column, as
+                        // the status bar counts it; a bare line keeps the
+                        // caret's column, as it always did.
+                        self.status = match col {
+                            Some(col) => {
+                                self.editor.goto_visual_col(col);
+                                format!("Line {n}, column {col}")
+                            }
+                            None => format!("Line {n}"),
+                        };
                     }
                     _ => self.status = format!("Not a line number: {}", value.trim()),
                 }
@@ -787,7 +796,7 @@ impl App {
                 // gone or gone busy while the user typed) keeps the box open
                 // with the draft intact for a retry, like a failed comment
                 // reply keeps its draft.
-                let Some(host) = &self.pair_host else {
+                let Some(host) = &self.pair.host else {
                     self.status = String::from("Navigator is not active");
                     return;
                 };
@@ -799,7 +808,7 @@ impl App {
                         self.close_input_prompt();
                         self.status = format!("Asked {name} about {file}:{}", range.0 + 1);
                         // Anchor the turn's prose commentary where it was asked.
-                        self.pair_turn_origin = Some((file, range.0));
+                        self.pair.turn_origin = Some((file, range.0));
                     }
                     Err(e) => self.status = format!("Ask Navigator failed: {e}"),
                 }
@@ -818,7 +827,10 @@ impl App {
         };
         let purpose = picker.purpose;
         let selected = picker.selected;
-        let question = self.lsp_question.take();
+        let query = picker.query.clone();
+        let cursor = picker.cursor;
+        let scroll = picker.scroll;
+        let question = self.lsp.question.take();
         self.close_list_picker();
         let index = row.id.parse::<usize>().unwrap_or(0);
         match purpose {
@@ -1011,7 +1023,7 @@ impl App {
                 }
             }
             ListPurpose::DebugConfigType => {
-                self.debug_config_draft = Some(crate::dap::configs::ConfigDraft::new(
+                self.debug.config_draft = Some(crate::dap::configs::ConfigDraft::new(
                     &row.id,
                     crate::dap::configs::RequestKind::Launch,
                 ));
@@ -1044,7 +1056,7 @@ impl App {
                 }
             }
             ListPurpose::DebugConfigRequest => {
-                if let Some(draft) = self.debug_config_draft.as_mut() {
+                if let Some(draft) = self.debug.config_draft.as_mut() {
                     draft.request = if row.id == "attach" {
                         crate::dap::configs::RequestKind::Attach
                     } else {
@@ -1064,7 +1076,7 @@ impl App {
                     let found = idx
                         .parse::<usize>()
                         .ok()
-                        .and_then(|i| self.debug_compounds.get(i));
+                        .and_then(|i| self.debug.compounds.get(i));
                     if let Some(compound) = found.cloned() {
                         self.selected_debug_config = None;
                         self.selected_debug_compound = Some(compound.name.clone());
@@ -1082,7 +1094,7 @@ impl App {
                     .id
                     .parse::<usize>()
                     .ok()
-                    .and_then(|i| self.debug_configs.get(i))
+                    .and_then(|i| self.debug.configs.get(i))
                     .cloned()
                 {
                     self.selected_debug_config = Some(cfg.name.clone());
@@ -1112,7 +1124,7 @@ impl App {
             }
             ListPurpose::ReviewVerdict => {
                 use crate::review_threads::ReviewEvent;
-                self.review_verdict = Some(match row.id.as_str() {
+                self.review.verdict = Some(match row.id.as_str() {
                     "APPROVE" => ReviewEvent::Approve,
                     "REQUEST_CHANGES" => ReviewEvent::RequestChanges,
                     _ => ReviewEvent::Comment,
@@ -1172,7 +1184,10 @@ impl App {
                     .strip_prefix("kb:")
                     .and_then(crate::widgets::command_palette::Command::from_id)
                 {
-                    self.recording_shortcut = Some((cmd, std::time::Instant::now()));
+                    self.shortcut_capture = Some(ShortcutCapture::Recording {
+                        cmd,
+                        since: std::time::Instant::now(),
+                    });
                     self.status = format!(
                         "Press the new shortcut for \u{201c}{}\u{201d} (a function key or a chord with Cmd/Ctrl/Alt; Esc cancels)",
                         cmd.title()
@@ -1225,75 +1240,85 @@ impl App {
                 }
             }
             ListPurpose::Settings => {
-                match row.id.as_str() {
-                    "toggle:format_on_save" => self.toggle_format_on_save(),
-                    "toggle:auto_close_pairs" => self.toggle_auto_close_pairs(),
-                    "toggle:auto_save" => self.toggle_auto_save(),
-                    "toggle:auto_save_on_focus_change" => self.toggle_auto_save_on_focus_change(),
-                    "toggle:inline_blame" => self.toggle_inline_blame(),
-                    "toggle:indent_guides" => self.toggle_indent_guides(),
-                    "toggle:bracket_colors" => self.toggle_bracket_colors(),
-                    "toggle:render_whitespace" => self.toggle_render_whitespace(),
-                    "toggle:line_numbers" => self.cycle_line_numbers(),
-                    "toggle:vim_mode" => self.toggle_vim_mode(),
-                    "toggle:inline_values" => self.toggle_inline_values(),
-                    "toggle:inlay_hints" => self.toggle_inlay_hints(),
-                    "toggle:copy_on_select" => self.toggle_copy_on_select(),
-                    "toggle:log_highlight" => self.toggle_log_highlight(),
-                    "toggle:secret_redaction" => self.toggle_secret_redaction(),
-                    "toggle:format_on_type" => self.toggle_format_on_type(),
-                    "toggle:code_lens" => self.toggle_code_lens(),
-                    "toggle:terminal_suggestions" => self.toggle_terminal_suggestions(),
-                    "toggle:screen_reader" => self.toggle_screen_reader(),
-                    "cmd:keyboard_shortcuts" => {
-                        self.open_keyboard_shortcuts();
-                        return;
+                if !self.try_toggle_higher_layer_setting(&row.id) {
+                    match row.id.as_str() {
+                        "toggle:format_on_save" => self.toggle_format_on_save(),
+                        "toggle:auto_close_pairs" => self.toggle_auto_close_pairs(),
+                        "toggle:auto_save" => self.toggle_auto_save(),
+                        "toggle:auto_save_on_focus_change" => {
+                            self.toggle_auto_save_on_focus_change()
+                        }
+                        "toggle:inline_blame" => self.toggle_inline_blame(),
+                        "toggle:indent_guides" => self.toggle_indent_guides(),
+                        "toggle:bracket_colors" => self.toggle_bracket_colors(),
+                        "toggle:render_whitespace" => self.toggle_render_whitespace(),
+                        "toggle:line_numbers" => self.cycle_line_numbers(),
+                        "toggle:vim_mode" => self.toggle_vim_mode(),
+                        "toggle:multi_cursor_persist" => self.toggle_multi_cursor_persist(),
+                        "toggle:inline_values" => self.toggle_inline_values(),
+                        "toggle:inlay_hints" => self.toggle_inlay_hints(),
+                        "toggle:copy_on_select" => self.toggle_copy_on_select(),
+                        "toggle:log_highlight" => self.toggle_log_highlight(),
+                        "toggle:secret_redaction" => self.toggle_secret_redaction(),
+                        "toggle:format_on_type" => self.toggle_format_on_type(),
+                        "toggle:code_lens" => self.toggle_code_lens(),
+                        "toggle:terminal_suggestions" => self.toggle_terminal_suggestions(),
+                        "toggle:screen_reader" => self.toggle_screen_reader(),
+                        "cmd:keyboard_shortcuts" => {
+                            self.open_keyboard_shortcuts();
+                            return;
+                        }
+                        "cmd:color_theme" => {
+                            self.open_theme_picker();
+                            return;
+                        }
+                        "cmd:open_settings_json" => {
+                            self.open_config_file_in_editor(
+                                crate::prefs::config_path(),
+                                ConfigFileSeed::Settings,
+                            );
+                            return;
+                        }
+                        "cmd:open_user_settings_local_json" => {
+                            self.open_config_file_in_editor(
+                                crate::config_layers::user_local_config_path(),
+                                ConfigFileSeed::SettingsLayer,
+                            );
+                            return;
+                        }
+                        "cmd:open_workspace_settings_json" => {
+                            self.open_workspace_settings(false);
+                            return;
+                        }
+                        "cmd:open_workspace_settings_local_json" => {
+                            self.open_workspace_settings(true);
+                            return;
+                        }
+                        "cmd:open_keybindings_json" => {
+                            self.open_config_file_in_editor(
+                                crate::keymap::keybindings_path(),
+                                ConfigFileSeed::Keybindings,
+                            );
+                            return;
+                        }
+                        "cmd:configure_snippets" => {
+                            self.open_config_file_in_editor(
+                                crate::snippets::snippets_path(),
+                                ConfigFileSeed::Snippets,
+                            );
+                            return;
+                        }
+                        _ => return,
                     }
-                    "cmd:color_theme" => {
-                        self.open_theme_picker();
-                        return;
-                    }
-                    "cmd:open_settings_json" => {
-                        self.open_config_file_in_editor(
-                            crate::prefs::config_path(),
-                            ConfigFileSeed::Settings,
-                        );
-                        return;
-                    }
-                    "cmd:open_user_settings_local_json" => {
-                        self.open_config_file_in_editor(
-                            crate::config_layers::user_local_config_path(),
-                            ConfigFileSeed::SettingsLayer,
-                        );
-                        return;
-                    }
-                    "cmd:open_workspace_settings_json" => {
-                        self.open_workspace_settings(false);
-                        return;
-                    }
-                    "cmd:open_workspace_settings_local_json" => {
-                        self.open_workspace_settings(true);
-                        return;
-                    }
-                    "cmd:open_keybindings_json" => {
-                        self.open_config_file_in_editor(
-                            crate::keymap::keybindings_path(),
-                            ConfigFileSeed::Keybindings,
-                        );
-                        return;
-                    }
-                    "cmd:configure_snippets" => {
-                        self.open_config_file_in_editor(
-                            crate::snippets::snippets_path(),
-                            ConfigFileSeed::Snippets,
-                        );
-                        return;
-                    }
-                    _ => return,
                 }
                 // A toggle stays in the hub: reopen so the new value shows and
-                // the user can flip more without reinvoking the palette.
+                // the user can flip more without reinvoking the palette,
+                // keeping the filter query, caret, scroll, and toggled row
+                // selected (#1054).
                 self.open_settings_view();
+                if let Some(picker) = self.list_picker.as_mut() {
+                    picker.restore_view(query, cursor, &row.id, selected, scroll);
+                }
             }
         }
     }
@@ -1442,6 +1467,10 @@ impl App {
     }
 
     pub(super) fn open_rename_prompt(&mut self, path: PathBuf) {
+        if self.is_workspace_root(&path) {
+            self.status = String::from("Workspace roots cannot be renamed");
+            return;
+        }
         let parent = path
             .parent()
             .map(Path::to_path_buf)
@@ -1585,6 +1614,11 @@ impl App {
                 }
             }
             PromptKind::Rename(old_path) => {
+                if self.is_workspace_root(&old_path) {
+                    self.prompt = None;
+                    self.status = String::from("Workspace roots cannot be renamed");
+                    return;
+                }
                 let new_name = prompt.buffer.trim().to_string();
                 let parent = prompt.target_dir.clone();
                 // Validate now, while the prompt can still show the error;
@@ -1646,7 +1680,7 @@ impl App {
                 // The prompt captured buffer coordinates; the server wants
                 // UTF-16, so convert here rather than casting the char column.
                 let (line, character) = self.editor.pos_to_utf16(row, col);
-                let Some(lsp) = self.lsp.as_mut() else {
+                let Some(lsp) = self.lsp.manager.as_mut() else {
                     if let Some(p) = self.prompt.as_mut() {
                         p.error = Some("No language server for this file".to_string());
                     }
@@ -1768,4 +1802,47 @@ pub(super) fn resolve_typed_path(value: &str, home: Option<&Path>, root: &Path) 
         None => PathBuf::from(v),
     };
     Some(if p.is_absolute() { p } else { root.join(p) })
+}
+
+/// What Go to Line was given: `N` or `N:M` (also `N,M` and `N M`, the way
+/// the status bar's `Ln N, Col M` reads), as the 1-based line and, when
+/// there is one, the 1-based column. `None` for anything else.
+fn parse_line_and_column(value: &str) -> Option<(usize, Option<usize>)> {
+    let mut parts = value
+        .trim()
+        .split(|c: char| c == ':' || c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty());
+    let line = parts.next()?.parse().ok()?;
+    let col = match parts.next() {
+        Some(p) => Some(p.parse().ok()?),
+        None => None,
+    };
+    parts.next().is_none().then_some((line, col))
+}
+
+#[cfg(test)]
+mod line_and_column_tests {
+    use super::parse_line_and_column;
+
+    #[test]
+    fn a_line_alone_or_with_a_column_parses() {
+        assert_eq!(parse_line_and_column("8"), Some((8, None)));
+        assert_eq!(parse_line_and_column(" 8 "), Some((8, None)));
+        assert_eq!(parse_line_and_column("8:12"), Some((8, Some(12))));
+        assert_eq!(parse_line_and_column("8,12"), Some((8, Some(12))));
+        assert_eq!(parse_line_and_column("8, 12"), Some((8, Some(12))));
+        assert_eq!(parse_line_and_column("8 12"), Some((8, Some(12))));
+    }
+
+    #[test]
+    fn anything_else_does_not() {
+        for bad in ["", ":", "x", "8:", "8:x", "8:1:2", "-3", "8.5"] {
+            assert_eq!(
+                parse_line_and_column(bad),
+                bad.strip_suffix(':')
+                    .and_then(|l| l.parse().ok().map(|l| (l, None))),
+                "{bad:?}"
+            );
+        }
+    }
 }

@@ -54,6 +54,14 @@ impl<L: PartialEq> ImageOverlay<L> {
         self.under = None;
     }
 
+    /// Record a failed bake for `layout` so subsequent frames do not retry
+    /// decoding the same malformed or over-cap image on every redraw.
+    pub fn set_failed(&mut self, layout: L) {
+        self.image = None;
+        self.layout = Some(layout);
+        self.under = None;
+    }
+
     pub fn set_image(&mut self, image: String) {
         self.image = Some(image);
         self.under = None;
@@ -419,6 +427,11 @@ pub struct OverlayManager {
     /// The main loop only asks whether any of them fired, so one latch
     /// serves them all.
     pub popup_clear: ClearLatch,
+    /// Whether any listed modal pop-up (`App::popup_open`) was open on the last
+    /// image-clear check (#2419). Detecting transitions here guarantees every
+    /// modal in `Popup::ALL` evicts Kitty-layer graphics on open and re-arms
+    /// them on close without each opener remembering to touch `popup_clear`.
+    pub last_popup_open: bool,
     /// Inline-image overlay state, one slot per editor split column
     /// (`[0]` = left pane, `[1]` = right pane). When the editor is not
     /// split only `[0]` is used and `[1]` stays disabled. Keyed by

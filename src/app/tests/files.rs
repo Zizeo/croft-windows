@@ -1826,6 +1826,26 @@ fn status_path_speaks_workspace_relative_inside_the_root() {
         "/etc/hosts",
         "paths outside the root keep their absolute form"
     );
+
+    // Multi-root Save As must pre-fill a path relative to target_dir, not a
+    // root-prefixed status_path that would nest `api/api/main.rs` (#1075).
+    let api = tmp.path().join("api");
+    let web = tmp.path().join("web");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::create_dir_all(&web).unwrap();
+    let api_main = api.join("main.rs");
+    std::fs::write(&api_main, "fn main() {}\n").unwrap();
+    let mut multi = App::new(api.clone()).unwrap();
+    multi.roots.add(web.clone());
+    multi.editor.open_pinned(&api_main).unwrap();
+    assert_eq!(
+        multi.status_path(&api_main),
+        format!("api{}main.rs", std::path::MAIN_SEPARATOR)
+    );
+    multi.open_save_as_prompt();
+    let prompt = multi.prompt.as_ref().expect("save as prompt");
+    assert_eq!(prompt.target_dir, api);
+    assert_eq!(prompt.buffer, "main.rs");
 }
 
 /// Issue #213: files.autoSave onFocusChange. With the mode on, moving
@@ -2690,7 +2710,7 @@ fn cmd_k_y_yields_the_active_file_and_commentary_reaches_output() {
 
     let mut cmd = std::process::Command::new("python3");
     cmd.arg(&script).arg(&log).arg("notes");
-    app.pair_host =
+    app.pair.host =
         Some(crate::pair_host::PairHost::spawn_cmd(&socket, "navigator", None, cmd).unwrap());
     assert!(app.handle_cmd_k_chord(key(KeyCode::Char('y'), KeyModifiers::NONE)));
     assert!(
@@ -4216,7 +4236,8 @@ fn a_file_that_did_not_exist_yet_says_so() {
     app.scrub_history();
     app.handle_scrubber_key(KeyCode::Left);
     let view = app
-        .scrub_view
+        .scrub
+        .view
         .as_ref()
         .expect("a view even for a missing file");
     assert!(view.lines[0].contains("did not exist"), "{:?}", view.lines);
@@ -4312,7 +4333,7 @@ fn a_read_that_began_before_a_write_settled_does_not_undo_it() {
         let tmp = tempfile::tempdir().unwrap();
         let (gh, _log) = viewed_sync_gh(tmp.path(), "  *FileAsViewed*) echo '{}' ;;");
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.review_gh = gh.display().to_string();
+        app.review.gh = gh.display().to_string();
         let pr = || {
             crate::pr_review::parse_pr(
                 r#"{"number": 42, "url": "https://github.com/x/y/pull/42", "files": [{"path": "a.rs"}]}"#,
@@ -4324,14 +4345,14 @@ fn a_read_that_began_before_a_write_settled_does_not_undo_it() {
         // Tick a.rs: its mutation is queued, then sent.
         app.handle_pr_review_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
         app.poll_pr_viewed();
-        assert!(app.pr_viewed_write.is_some(), "in flight");
+        assert!(app.review.pr_viewed_write.is_some(), "in flight");
         // A refresh replaces the view and starts a read while it is.
         app.open_pr_review(pr(), String::from("x/y#42"));
         let (tx, rx) = std::sync::mpsc::channel();
-        app.pr_viewed_fetch = Some((String::from("x/y#42"), app.pr_viewed_seq, rx));
+        app.review.pr_viewed_fetch = Some((String::from("x/y#42"), app.review.pr_viewed_seq, rx));
         // The write lands and settles before the read answers ...
         settle_viewed_writes(&mut app);
-        assert!(app.pr_viewed_queue.is_empty() && app.pr_viewed_write.is_none());
+        assert!(app.review.pr_viewed_queue.is_empty() && app.review.pr_viewed_write.is_none());
         // ... with what GitHub said before it: unviewed.
         let mut states = std::collections::BTreeMap::new();
         states.insert(
@@ -4350,7 +4371,7 @@ fn a_read_that_began_before_a_write_settled_does_not_undo_it() {
         );
         // A read that begins after the write settled is trusted again.
         let (tx, rx) = std::sync::mpsc::channel();
-        app.pr_viewed_fetch = Some((String::from("x/y#42"), app.pr_viewed_seq, rx));
+        app.review.pr_viewed_fetch = Some((String::from("x/y#42"), app.review.pr_viewed_seq, rx));
         let mut states = std::collections::BTreeMap::new();
         states.insert(
             String::from("a.rs"),

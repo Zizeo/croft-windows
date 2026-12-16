@@ -28,6 +28,9 @@ use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// The longest croft waits between checks of the program and the clock.
@@ -201,7 +204,26 @@ impl Bounded {
     #[track_caller]
     pub(crate) fn run(self, cmd: &mut Command) -> Result<Ran, RunError> {
         super::about_to_wait(cmd.get_program());
-        self.run_with(cmd, None)
+        self.run_with(cmd, None, None).map_err(Short::into_error)
+    }
+
+    /// [`Self::run`] for work nobody may want by the time it ends
+    /// ([`crate::jobs::Job::spawn_stoppable`]): once `unwanted` is set, the
+    /// program is killed as at the limit, with everything it started when it
+    /// runs apart, and `None` says so. Let go of without that, a whole-project
+    /// check of a workspace left behind ran its compiler to the end (#2903).
+    #[track_caller]
+    pub(crate) fn run_unless(
+        self,
+        cmd: &mut Command,
+        unwanted: &AtomicBool,
+    ) -> Option<Result<Ran, RunError>> {
+        super::about_to_wait(cmd.get_program());
+        match self.run_with(cmd, None, Some(unwanted)) {
+            Ok(ran) => Some(Ok(ran)),
+            Err(Short::Error(e)) => Some(Err(e)),
+            Err(Short::Unwanted) => None,
+        }
     }
 
     /// [`Self::run`], handing the program `input` on its stdin, which closes
@@ -211,21 +233,37 @@ impl Bounded {
     #[track_caller]
     pub(crate) fn run_fed(self, cmd: &mut Command, input: &[u8]) -> Result<Ran, RunError> {
         super::about_to_wait(cmd.get_program());
-        self.run_with(cmd, Some(input))
+        self.run_with(cmd, Some(input), None)
+            .map_err(Short::into_error)
     }
 
     #[cfg(unix)]
-    fn run_with(self, cmd: &mut Command, input: Option<&[u8]>) -> Result<Ran, RunError> {
-        self.run_with_unix(cmd, input)
+    fn run_with(
+        self,
+        cmd: &mut Command,
+        input: Option<&[u8]>,
+        unwanted: Option<&AtomicBool>,
+    ) -> Result<Ran, Short> {
+        self.run_with_unix(cmd, input, unwanted)
     }
 
     #[cfg(windows)]
-    fn run_with(self, cmd: &mut Command, input: Option<&[u8]>) -> Result<Ran, RunError> {
-        self.run_with_windows(cmd, input)
+    fn run_with(
+        self,
+        cmd: &mut Command,
+        input: Option<&[u8]>,
+        unwanted: Option<&AtomicBool>,
+    ) -> Result<Ran, Short> {
+        self.run_with_windows(cmd, input, unwanted)
     }
 
     #[cfg(unix)]
-    fn run_with_unix(self, cmd: &mut Command, input: Option<&[u8]>) -> Result<Ran, RunError> {
+    fn run_with_unix(
+        self,
+        cmd: &mut Command,
+        input: Option<&[u8]>,
+        unwanted: Option<&AtomicBool>,
+    ) -> Result<Ran, Short> {
         let deadline = Instant::now() + self.limit;
         cmd.stdin(if input.is_some() {
             Stdio::piped()
@@ -278,7 +316,7 @@ impl Bounded {
             (Ok(stdout), Ok(stderr), Ok(feed)) => ([stdout, stderr], feed),
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 stop(child, self.apart);
-                return Err(RunError::Pipe(e));
+                return Err(RunError::Pipe(e).into());
             }
         };
         let mut quiet = 0u32;
@@ -289,7 +327,7 @@ impl Bounded {
                     Ok(took) => heard |= took,
                     Err(refused) => {
                         stop(child, self.apart);
-                        return Err(refused);
+                        return Err(refused.into());
                     }
                 }
             }
@@ -309,20 +347,48 @@ impl Bounded {
                     });
                 }
                 Ok(None) => {
+                    if unwanted.is_some_and(|u| u.load(Ordering::Relaxed)) {
+                        stop(child, self.apart);
+                        return Err(Short::Unwanted);
+                    }
                     let now = Instant::now();
                     if now >= deadline {
                         stop(child, self.apart);
-                        return Err(RunError::TimedOut);
+                        return Err(RunError::TimedOut.into());
                     }
                     quiet = if heard { 0 } else { quiet.saturating_add(1) };
                     wait_for_pipes(&pipes, &feed, pause(quiet).min(deadline - now));
                 }
                 Err(e) => {
                     stop(child, self.apart);
-                    return Err(RunError::Wait(e));
+                    return Err(RunError::Wait(e).into());
                 }
             }
         }
+    }
+}
+
+/// Why a run ended short of the program's exit.
+enum Short {
+    Error(RunError),
+    /// Nobody wanted its result any more ([`Bounded::run_unless`]).
+    Unwanted,
+}
+
+impl Short {
+    /// The error of a run that could not be unwanted: only
+    /// [`Bounded::run_unless`] hands the run a flag to stop on.
+    fn into_error(self) -> RunError {
+        match self {
+            Short::Error(e) => e,
+            Short::Unwanted => unreachable!("only a run handed a flag is stopped by it"),
+        }
+    }
+}
+
+impl From<RunError> for Short {
+    fn from(e: RunError) -> Self {
+        Short::Error(e)
     }
 }
 
@@ -725,7 +791,8 @@ mod win_impl {
         bounded: Bounded,
         cmd: &mut Command,
         input: Option<&[u8]>,
-    ) -> Result<Ran, RunError> {
+        unwanted: Option<&AtomicBool>,
+    ) -> Result<Ran, Short> {
         let deadline = Instant::now() + bounded.limit;
         let has_input = input.is_some_and(|b| !b.is_empty());
         cmd.stdin(if has_input {
@@ -773,7 +840,7 @@ mod win_impl {
                     .or_else(|| stderr_drain.try_take_error())
                     .unwrap_or(RunError::TimedOut);
                 win_child.kill_async();
-                return Err(err);
+                return Err(err.into());
             }
             match win_child.child_mut().try_wait() {
                 Ok(Some(status)) => {
@@ -794,11 +861,16 @@ mod win_impl {
                     });
                 }
                 Ok(None) => {
+                    if unwanted.is_some_and(|u| u.load(Ordering::Relaxed)) {
+                        abort.store(true, Ordering::Release);
+                        win_child.kill_async();
+                        return Err(Short::Unwanted);
+                    }
                     let now = Instant::now();
                     if now >= deadline {
                         abort.store(true, Ordering::Release);
                         win_child.kill_async();
-                        return Err(RunError::TimedOut);
+                        return Err(RunError::TimedOut.into());
                     }
                     std::thread::sleep(pause(quiet).min(deadline - now));
                     quiet = quiet.saturating_add(1);
@@ -806,7 +878,7 @@ mod win_impl {
                 Err(e) => {
                     abort.store(true, Ordering::Release);
                     win_child.kill_async();
-                    return Err(RunError::Wait(e));
+                    return Err(RunError::Wait(e).into());
                 }
             }
         }
@@ -815,8 +887,13 @@ mod win_impl {
 
 #[cfg(windows)]
 impl Bounded {
-    fn run_with_windows(self, cmd: &mut Command, input: Option<&[u8]>) -> Result<Ran, RunError> {
-        win_impl::run_with_windows(self, cmd, input)
+    fn run_with_windows(
+        self,
+        cmd: &mut Command,
+        input: Option<&[u8]>,
+        unwanted: Option<&AtomicBool>,
+    ) -> Result<Ran, Short> {
+        win_impl::run_with_windows(self, cmd, input, unwanted)
     }
 }
 
@@ -1002,6 +1079,74 @@ mod tests {
             .run(&mut sh("exec yes x"));
         assert!(matches!(run, Err(RunError::TimedOut)), "{run:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// #2903 review: a run nobody wants any more is killed, with what it
+    /// started when it runs apart, long before its limit, and says it was
+    /// stopped rather than how the program ended.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unwanted_run_is_killed_with_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        let unwanted = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = unwanted.clone();
+        let pids_at = pids.clone();
+        let setter = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !pids_at.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let run = Bounded {
+            stdout: Keep::Nothing,
+            stderr: Keep::Nothing,
+            apart: Apart::Session,
+            limit: Duration::from_secs(60),
+            retry_busy: false,
+        }
+        .run_unless(
+            &mut sh(&format!(
+                "sleep 30 & echo $$ $! > '{}.tmp' && mv '{0}.tmp' '{0}'; wait",
+                pids.display()
+            )),
+            &unwanted,
+        );
+        setter.join().unwrap();
+        assert!(run.is_none(), "{run:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "stopped at once"
+        );
+        let pids = std::fs::read_to_string(&pids).unwrap();
+        let pids: Vec<i32> = pids
+            .split_whitespace()
+            .map(|p| p.parse().unwrap())
+            .collect();
+        let [shell, helper] = pids[..] else {
+            panic!("{pids:?}");
+        };
+        assert!(wait_gone(shell), "the program is killed");
+        assert!(wait_gone(helper), "and what it started with it");
+    }
+
+    /// #2903 review negative: a run that is still wanted goes to its exit.
+    #[cfg(unix)]
+    #[test]
+    fn a_wanted_run_goes_to_its_exit() {
+        let wanted = AtomicBool::new(false);
+        let ran = bounded(
+            Keep::All { cap: 64 },
+            Keep::Nothing,
+            Duration::from_secs(10),
+        )
+        .run_unless(&mut sh("echo done"), &wanted)
+        .expect("still wanted")
+        .expect("ran");
+        assert!(ran.status.success());
+        assert_eq!(ran.stdout.into_bytes(), b"done\n");
     }
 
     /// A program that finishes at once is seen to have finished within a
@@ -1380,5 +1525,40 @@ mod windows_tests {
         assert!(ran.status.success());
         assert!(ran.took_input);
         assert!(ran.stdout.text().contains("hello bounded"));
+    }
+
+    #[test]
+    fn windows_bounded_run_unless_stops_when_unwanted_and_completes_when_wanted() {
+        let wanted = AtomicBool::new(false);
+        let ran = bounded(
+            Keep::All { cap: 64 },
+            Keep::Nothing,
+            Apart::No,
+            Duration::from_secs(5),
+        )
+        .run_unless(&mut cmd_c("echo done"), &wanted)
+        .expect("still wanted")
+        .expect("ran");
+        assert!(ran.status.success());
+        assert!(ran.stdout.text().contains("done"));
+
+        let unwanted = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = unwanted.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let mut slow_cmd = Command::new("powershell.exe");
+        slow_cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+        let started = Instant::now();
+        let stopped = bounded(
+            Keep::Nothing,
+            Keep::Nothing,
+            Apart::Session,
+            Duration::from_secs(10),
+        )
+        .run_unless(&mut slow_cmd, &unwanted);
+        assert!(stopped.is_none(), "{stopped:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

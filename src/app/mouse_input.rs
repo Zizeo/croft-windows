@@ -4,6 +4,47 @@
 use super::*;
 use crate::widgets::source_control::KeyStop;
 
+/// The editor's word hover: the pointer's dwell, the open popup, the
+/// request in flight and the word, document and screen cell it was asked
+/// about, the diagnostic block shown above the reply, and whether the
+/// keyboard asked for it at the caret.
+pub(super) struct HoverState {
+    pub(super) dwell: HoverDwell,
+    pub(super) popup: Option<crate::widgets::hover_popup::HoverPopup>,
+    pub(super) request_id: Option<u64>,
+    pub(super) anchor: Option<(u16, u16)>,
+    pub(super) word: Option<(usize, usize, usize)>,
+    /// Diagnostic block for the point a hover is anchored to, captured
+    /// synchronously when the dwell fires (server diagnostics already live in
+    /// the editor). Stacked above the async LSP hover reply by `compose_hover`
+    /// so a squiggle's message shows even when the server returns no type info.
+    pub(super) diagnostic: Option<String>,
+    /// Set when the keyboard asked for the hover at the caret (#1518), not
+    /// the pointer's rest: its reply is checked against the caret, and says
+    /// there is no hover only over the status line this holds, the one shown
+    /// at the request, so a newer message is not replaced.
+    pub(super) at_caret: Option<String>,
+    /// The tab and edit count the hover was asked about: a reply after
+    /// either changed (a paste over the word keeps its span) is dropped.
+    pub(super) doc: (Option<PathBuf>, u64),
+}
+
+impl HoverState {
+    /// No dwell, popup or request yet.
+    pub(super) fn new() -> Self {
+        Self {
+            dwell: HoverDwell::default(),
+            popup: None,
+            request_id: None,
+            anchor: None,
+            word: None,
+            diagnostic: None,
+            at_caret: None,
+            doc: (None, 0),
+        }
+    }
+}
+
 impl App {
     /// [`Self::ui_tooltip_at`], plus the hints whose text is what sits under
     /// the pointer rather than a control's name: a Search result row shows
@@ -215,11 +256,12 @@ impl App {
     pub(super) fn on_mouse_moved(&mut self, col: u16, row: u16, in_editor: bool) {
         // Crossing onto the hover keeps it, so the wheel can reach it.
         if self
-            .hover_popup
+            .hover
+            .popup
             .as_ref()
             .is_some_and(|p| rect_contains(p.last_area, col, row))
         {
-            self.hover.clear();
+            self.hover.dwell.clear();
             return;
         }
         // Activity-bar hover: brighten the icon under the pointer. Re-emit the
@@ -281,11 +323,11 @@ impl App {
         // tab, so the tooltip keeps showing while the pointer drifts a few
         // cells within the same tab (matches the LSP "same word" rule).
         if let Some(idx) = self.editor.tab_at(col, row) {
-            self.hover.clear();
-            self.hover_popup = None;
-            self.hover_word = None;
-            self.hover_diagnostic = None;
-            self.hover_request_id = None;
+            self.hover.dwell.clear();
+            self.hover.popup = None;
+            self.hover.word = None;
+            self.hover.diagnostic = None;
+            self.hover.request_id = None;
             if self.tab_hover_idx != Some(idx) {
                 self.tab_hover.on_move(std::time::Instant::now(), col, row);
                 self.tab_hover_idx = Some(idx);
@@ -297,25 +339,28 @@ impl App {
         self.tab_tooltip = None;
         self.tab_hover_idx = None;
         if !in_editor {
-            self.hover.clear();
+            self.hover.dwell.clear();
             // A terminal-annotation note survives pointer drift while the
             // pointer stays on its own span (the editor's same-region rule);
             // leaving the span dismisses it. Matching the popup's text to
             // the span's note keeps a stale editor hover from hiding here.
             let over_own_note = self
-                .hover_popup
+                .hover
+                .popup
                 .as_ref()
                 .zip(self.terminal().annotation_at(col, row))
                 .is_some_and(|(popup, (_, note))| popup.lines.join("\n") == note);
             if !over_own_note {
-                self.hover_popup = None;
+                self.hover.popup = None;
             }
-            self.hover_word = None;
-            self.hover_diagnostic = None;
-            self.hover_request_id = None;
+            self.hover.word = None;
+            self.hover.diagnostic = None;
+            self.hover.request_id = None;
             return;
         }
-        self.hover.on_move(std::time::Instant::now(), col, row);
+        self.hover
+            .dwell
+            .on_move(std::time::Instant::now(), col, row);
         // The blame card (#1556) belongs to the annotation of its commit,
         // not to a word: it stays while the pointer moves along that and
         // goes when the pointer leaves it.
@@ -324,70 +369,75 @@ impl App {
                 return;
             }
             self.blame_hover = None;
-            self.hover_popup = None;
+            self.hover.popup = None;
         }
-        if self.hover_popup.is_some() {
+        if self.hover.popup.is_some() {
             let current = self
                 .editor
                 .buffer_pos_at(col, row)
                 .and_then(|(line, c)| self.editor.hover_region_at(line, c));
-            if current != self.hover_word {
-                self.hover_popup = None;
-                self.hover_word = None;
-                self.hover_diagnostic = None;
-                self.hover_request_id = None;
+            if current != self.hover.word {
+                self.hover.popup = None;
+                self.hover.word = None;
+                self.hover.diagnostic = None;
+                self.hover.request_id = None;
             }
         }
     }
 
-    pub(super) fn poll_hover(&mut self) {
-        if !self.hover.due(std::time::Instant::now(), HOVER_DELAY) {
-            return;
+    /// Fire the editor hover once its dwell crosses `HOVER_DELAY`. Returns
+    /// `true` when a hover popup changed synchronously (for example a
+    /// diagnostic over punctuation or a debugger variable value) so the frame
+    /// loop redraws even without software cursor-blink ticks.
+    pub(super) fn poll_hover(&mut self) -> bool {
+        if !self.hover.dwell.due(std::time::Instant::now(), HOVER_DELAY) {
+            return false;
         }
-        self.hover.mark_fired();
-        if self.completion_popup.is_some() {
-            return;
+        self.hover.dwell.mark_fired();
+        if self.completion.popup.is_some() {
+            return false;
         }
         if self.editor.has_non_text_view() {
-            return;
+            return false;
         }
-        let Some((col, row)) = self.hover.cell() else {
-            return;
+        let Some((col, row)) = self.hover.dwell.cell() else {
+            return false;
         };
-        self.hover_at_cell(col, row);
+        self.hover_at_cell(col, row)
     }
 
     /// Resolve a hover at screen cell `(col, row)`: capture any diagnostic
     /// under the point synchronously and, for a real identifier, fire the
     /// async `textDocument/hover`. Split out of `poll_hover` so the dwell
-    /// timer doesn't have to be driven to test the resolution logic.
-    pub(super) fn hover_at_cell(&mut self, col: u16, row: u16) {
+    /// timer doesn't have to be driven to test the resolution logic. Returns
+    /// `true` when `self.hover.popup` changed synchronously.
+    pub(super) fn hover_at_cell(&mut self, col: u16, row: u16) -> bool {
         if let Some(hash) = self.editor.blame_commit_at(col, row) {
             self.hover_blame_card(col, row, hash.to_string());
-            return;
+            return false;
         }
         let Some((line, c)) = self.editor.buffer_pos_at(col, row) else {
-            return;
+            return false;
         };
-        self.hover_at(line, c, (col, row), false);
+        self.hover_at(line, c, (col, row), false)
     }
 
     /// Show or Focus Hover (#1518): the hover the pointer's rest would open,
     /// for the caret, anchored at the caret's cell. Says so when there is
     /// nothing to show, where the pointer's hover stays silent.
     pub(super) fn show_hover_at_caret(&mut self) {
-        self.hover_popup = None;
-        self.hover_diagnostic = None;
-        self.hover_request_id = None;
+        self.hover.popup = None;
+        self.hover.diagnostic = None;
+        self.hover.request_id = None;
         // A pointer that came to rest just before the command would fire its
         // own hover next frame and take this one's place.
-        self.hover.clear();
+        self.hover.dwell.clear();
         let Some(anchor) = self.editor.cursor_screen_pos() else {
             return;
         };
         let (line, c) = self.caret_hover_point();
         self.hover_at(line, c, anchor, true);
-        if self.hover_popup.is_none() && self.hover_request_id.is_none() {
+        if self.hover.popup.is_none() && self.hover.request_id.is_none() {
             self.status = String::from(NO_HOVER_AT_CARET);
         }
     }
@@ -407,52 +457,62 @@ impl App {
     }
 
     /// Resolve a hover at buffer `(line, c)` with its popup at screen cell
-    /// `anchor`, for the pointer or, with `at_caret`, the caret.
-    pub(super) fn hover_at(&mut self, line: usize, c: usize, anchor: (u16, u16), at_caret: bool) {
+    /// `anchor`, for the pointer or, with `at_caret`, the caret. Returns
+    /// `true` when `self.hover.popup` changed synchronously.
+    pub(super) fn hover_at(
+        &mut self,
+        line: usize,
+        c: usize,
+        anchor: (u16, u16),
+        at_caret: bool,
+    ) -> bool {
         let (col, row) = anchor;
         // The region (word, or else a diagnostic span over punctuation) the
         // popup belongs to. Nothing of interest under the point → no hover.
         let Some(region) = self.editor.hover_region_at(line, c) else {
-            return;
+            return false;
         };
-        self.hover_anchor = Some((col, row));
-        self.hover_word = Some(region);
-        self.hover_at_caret = at_caret.then(|| self.status.clone());
-        self.hover_doc = (self.editor.path.clone(), self.editor.edit_seq);
+        self.hover.anchor = Some((col, row));
+        self.hover.word = Some(region);
+        self.hover.at_caret = at_caret.then(|| self.status.clone());
+        self.hover.doc = (self.editor.path.clone(), self.editor.edit_seq);
         // Debug hover-to-evaluate: while paused, hovering a variable shows its
         // current value (from the loaded locals/globals) instead of the LSP
         // type hover. Takes priority because the live value is what the user
         // wants mid-debug.
         if let Some(text) = self.debug_hover_value(line, c) {
-            self.hover_request_id = None;
-            self.hover_diagnostic = None;
-            self.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+            self.hover.request_id = None;
+            self.hover.diagnostic = None;
+            self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
                 text,
                 (col, row),
             ));
-            return;
+            return true;
         }
         // Server diagnostics are already in the editor, so capture the
         // message synchronously; the squiggle's message must show even if the
         // server has no type info (or no LSP is attached at all).
-        self.hover_diagnostic =
+        self.hover.diagnostic =
             format_diagnostics(&self.editor.diagnostics_at(line, c, self.workspace_root()));
         // Only a real word is worth a `textDocument/hover` round-trip; over
         // punctuation there is no symbol to describe, so show the diagnostic
         // alone right away.
         let word = self.editor.word_at(line, c).is_some();
-        // Converted before the match: `self.lsp.as_mut()` borrows self for the
+        // Converted before the match: `self.lsp.manager.as_mut()` borrows self for the
         // whole scrutinee, so the editor is unreachable inside the arm.
         let (uline, uchar) = self.editor.pos_to_utf16(line, c);
-        match (word, self.editor.path.clone(), self.lsp.as_mut()) {
+        match (word, self.editor.path.clone(), self.lsp.manager.as_mut()) {
             (true, Some(path), Some(lsp)) => {
                 let id = lsp.request_hover(path, uline, uchar);
-                self.hover_request_id = Some(id);
+                self.hover.request_id = Some(id);
+                false
             }
             _ => {
-                self.hover_request_id = None;
-                self.hover_popup = compose_hover(self.hover_diagnostic.as_deref(), None)
+                self.hover.request_id = None;
+                let had_popup = self.hover.popup.is_some();
+                self.hover.popup = compose_hover(self.hover.diagnostic.as_deref(), None)
                     .map(|text| crate::widgets::hover_popup::HoverPopup::new(text, (col, row)));
+                self.hover.popup.is_some() || had_popup
             }
         }
     }
@@ -486,40 +546,41 @@ impl App {
     }
 
     pub fn drain_lsp_hover(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         let mut changed = false;
         while let Some(result) = lsp.drain_hover() {
-            if Some(result.request_id) != self.hover_request_id {
+            if Some(result.request_id) != self.hover.request_id {
                 continue;
             }
-            if self.hover_doc.0 != self.editor.path || self.hover_doc.1 != self.editor.edit_seq {
+            if self.hover.doc.0 != self.editor.path || self.hover.doc.1 != self.editor.edit_seq {
                 continue;
             }
             // A keyboard hover belongs to the caret (#1518), a dwell's to the
             // pointer; either may have moved off the word since the request.
-            let current = if self.hover_at_caret.is_some() {
+            let current = if self.hover.at_caret.is_some() {
                 let (line, ch) = self.caret_hover_point();
                 self.editor.hover_region_at(line, ch)
             } else {
                 self.hover
+                    .dwell
                     .cell()
                     .and_then(|(c, r)| self.editor.buffer_pos_at(c, r))
                     .and_then(|(line, ch)| self.editor.hover_region_at(line, ch))
             };
-            if current != self.hover_word {
+            if current != self.hover.word {
                 continue;
             }
             // Diagnostic on top, type info below (VS Code PR #166560). Either
             // side may be empty; an all-empty compose hides the popup.
-            let anchor = self.hover_anchor.unwrap_or((0, 0));
+            let anchor = self.hover.anchor.unwrap_or((0, 0));
             // The server's part is about a symbol in this file's language,
             // which a `surfaces` card lays out as path, signature and docs.
             let lang = self.editor.language();
             let symbol = result.text.is_some();
-            self.hover_popup =
-                compose_hover(self.hover_diagnostic.as_deref(), result.text.as_deref()).map(
+            self.hover.popup =
+                compose_hover(self.hover.diagnostic.as_deref(), result.text.as_deref()).map(
                     |text| {
                         let popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
                         if symbol {
@@ -529,7 +590,7 @@ impl App {
                         }
                     },
                 );
-            if self.hover_popup.is_none() && self.hover_at_caret.as_ref() == Some(&self.status) {
+            if self.hover.popup.is_none() && self.hover.at_caret.as_ref() == Some(&self.status) {
                 self.status = String::from(NO_HOVER_AT_CARET);
             }
             changed = true;
@@ -547,8 +608,8 @@ impl App {
     /// having two copies is how the swallow branch came to skip it entirely.
     pub(super) fn dismiss_click_overlays(&mut self, m: MouseEvent) {
         if !matches!(m.kind, MouseEventKind::Up(_)) {
-            self.hover_popup = None;
-            self.hover_diagnostic = None;
+            self.hover.popup = None;
+            self.hover.diagnostic = None;
         }
         self.tab_tooltip = None;
         self.tab_hover.clear();
@@ -556,7 +617,7 @@ impl App {
         self.ui_tooltip = None;
         self.ui_hover.clear();
         self.ui_tooltip_label = None;
-        self.hover.clear();
+        self.hover.dwell.clear();
     }
 
     pub(super) fn handle_mouse(&mut self, m: MouseEvent) {
@@ -593,32 +654,34 @@ impl App {
     /// a program in a terminal pane asked for still gets its release there,
     /// so the program never sees the button held down.
     pub(super) fn abandon_mouse_gestures(&mut self, m: &MouseEvent) {
-        self.editor_tab_drag_from = None;
-        self.editor_line_drag = None;
-        if let Some(fp) = self.terminal_pointer_forwarded.take()
-            && let Some(idx) = self.forwarded_pane_index(fp)
-        {
-            let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
-            self.terminals[idx].report_mouse(
-                MouseButtonKind::Left,
-                MouseAction::Release,
-                col,
-                row,
-                mouse_mods(m),
-            );
-            if fp.selecting {
-                self.terminals[idx].end_drag();
+        match self.gesture.take() {
+            Some(Gesture::TerminalForwarded { fp, .. }) => {
+                if let Some(idx) = self.forwarded_pane_index(fp) {
+                    let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
+                    self.terminals[idx].report_mouse(
+                        MouseButtonKind::Left,
+                        MouseAction::Release,
+                        col,
+                        row,
+                        mouse_mods(m),
+                    );
+                    if fp.selecting {
+                        self.terminals[idx].end_drag();
+                    }
+                }
             }
+            Some(Gesture::TerminalSelect { .. }) => {
+                if self.active_terminal < self.terminals.len() {
+                    self.terminal_mut().end_drag();
+                }
+            }
+            Some(Gesture::Explorer(_)) => {
+                self.tree.drag_target = None;
+            }
+            _ => {}
         }
-        self.terminal_select_autoscroll = None;
-        self.terminal_drag_from = None;
         if self.editor.box_selecting() {
             self.editor.end_box_select();
-        }
-        self.gesture = None;
-        self.scrub_dragging = false;
-        if self.tree_drag.take().is_some() {
-            self.tree.drag_target = None;
         }
         // A selection being dragged in a rendered view keeps what it has
         // selected, but stops following the pointer: its views take a drag
@@ -632,19 +695,348 @@ impl App {
         }
     }
 
-    /// A drag while `gesture` is live: the splitter, scrollbar thumb or
-    /// minimap follows the pointer; a breakpoint-lane press drops it.
-    fn drag_gesture(&mut self, gesture: Gesture, column: u16, row: u16) {
+    /// Clear click trackers once a drag moves off the press cell. Some
+    /// terminals emit a Drag at the same cell as the Down even when the user
+    /// hasn't actually dragged, so stationary drags keep the trackers armed.
+    fn clear_click_trackers_if_moved(&mut self, column: u16, row: u16) {
+        self.editor_click.clear_if_moved(column, row);
+        self.tree_click.clear_if_moved(column, row);
+        self.terminal_click.clear_if_moved(column, row);
+        // The modified tracker gets the same cancellation so a bound
+        // `ctrl+double_click` never fires across a drag.
+        self.modified_click.clear_if_moved(column, row);
+    }
+
+    /// A drag while `gesture` is live: every variant updates itself without
+    /// leaking into unrelated panes and returns the gesture to keep live.
+    fn drag_gesture(
+        &mut self,
+        gesture: Gesture,
+        m: &MouseEvent,
+        in_editor: bool,
+        in_tree: bool,
+    ) -> Option<Gesture> {
+        let (column, row) = (m.column, m.row);
         match gesture {
-            Gesture::Splitter(kind) => self.handle_splitter_drag(kind, column, row),
-            Gesture::Minimap => self.minimap_scroll_to_row(row),
+            Gesture::Splitter(kind) => {
+                self.handle_splitter_drag(&kind, column, row);
+                Some(Gesture::Splitter(kind))
+            }
+            Gesture::Minimap => {
+                self.minimap_scroll_to_row(row);
+                Some(Gesture::Minimap)
+            }
             Gesture::EditorHScrollbar => {
                 self.editor.scroll_to_bar_x(column);
                 self.poke_cursor();
+                Some(Gesture::EditorHScrollbar)
             }
             // The lane press owns its gesture: no selection drag (#1544).
-            Gesture::BreakpointLane => {}
-            Gesture::Scrollbar(bar) => self.drag_scrollbar(bar, row),
+            Gesture::BreakpointLane => Some(Gesture::BreakpointLane),
+            Gesture::Scrollbar(bar) => {
+                self.drag_scrollbar(bar, row);
+                Some(Gesture::Scrollbar(bar))
+            }
+            Gesture::Scrub => {
+                if self.scrub.scrubber.is_some() {
+                    self.scrub_seek_column(column);
+                }
+                Some(Gesture::Scrub)
+            }
+            // Tab drag (#1565): live reorder, as the terminal panes below do.
+            // Crossing another tab of the same bar moves the dragged tab there;
+            // it stays active and the drag follows it.
+            Gesture::EditorTab(mut from) => {
+                if let Some(to) = self.editor.tab_at(column, row)
+                    && to != from
+                    && let Some(at) = self.editor.move_tab(from, to)
+                {
+                    from = at;
+                    self.poke_cursor();
+                }
+                Some(Gesture::EditorTab(from))
+            }
+            // Live reorder: the moment the pointer crosses another pane
+            // (side-by-side) or rail row (maximize mode), the dragged terminal
+            // moves there and the drag follows it. `move_terminal` keeps the
+            // dragged pane active.
+            Gesture::TerminalPane(mut from) => {
+                let target = if self.terminal_pane_maximized && self.terminals.len() > 1 {
+                    self.panel_hits
+                        .rail_rows
+                        .iter()
+                        .position(|r| rect_contains(*r, column, row))
+                } else {
+                    self.terminal_at_pos(column, row)
+                };
+                if let Some(to) = target
+                    && to != from
+                {
+                    self.move_terminal(from, to);
+                    from = to;
+                }
+                Some(Gesture::TerminalPane(from))
+            }
+            Gesture::EditorLine(anchor) => {
+                self.clear_click_trackers_if_moved(column, row);
+                if in_editor {
+                    self.editor.select_lines_at(Some(anchor), column, row);
+                    self.poke_cursor();
+                }
+                Some(Gesture::EditorLine(anchor))
+            }
+            Gesture::Explorer(mut drag) => {
+                self.clear_click_trackers_if_moved(column, row);
+                // Promote to a real drag-and-drop the moment the pointer leaves
+                // the initiating cell.
+                let (_, sx, sy) = drag.started_at;
+                if column != sx || row != sy {
+                    drag.armed = true;
+                }
+                if in_tree && self.sidebar_view == SidebarView::Explorer {
+                    if drag.armed {
+                        drag.target_idx = drag_target_index(&self.tree, row, &drag.paths);
+                        self.tree.drag_target = drag.target_idx;
+                    } else if self.tree.sticky_row_at(row).is_none()
+                        && let Some(idx) = self.tree.node_at_y(row)
+                    {
+                        // Never extend the selection onto rows the sticky band
+                        // covers — they are invisible under it (#126).
+                        self.tree.select(idx);
+                    }
+                } else {
+                    // Pointer dragged outside the Explorer: keep the drag alive
+                    // so dropping back inside lands, and clear the drop
+                    // highlight so releasing here cancels cleanly (#2947).
+                    drag.target_idx = None;
+                    self.tree.drag_target = None;
+                }
+                Some(Gesture::Explorer(drag))
+            }
+            // A drag after a press that went to a mouse-tracking child (#474)
+            // belongs to whoever can use it: motion reports under 1002/1003,
+            // or croft's own text selection anchored at `fp.press` on the
+            // origin pane under click-only 1000 (Claude Code). Edge
+            // auto-scroll is armed only while the origin is still the active
+            // pane, because the tick scrolls the active one. A gesture whose
+            // pane is gone ends here with nothing to deliver.
+            Gesture::TerminalForwarded { mut fp, .. } => {
+                self.clear_click_trackers_if_moved(column, row);
+                let idx = self.forwarded_pane_index(fp)?;
+                if self.terminals[idx].mouse_motion_reporting() {
+                    let (col, r) = self.terminals[idx].clamp_to_grid(column, row);
+                    // Motion reporting was just checked, so the verdict is
+                    // known; `let _` says "already decided", not "ignored".
+                    let _ = self.terminals[idx].report_mouse(
+                        MouseButtonKind::Left,
+                        MouseAction::Motion,
+                        col,
+                        r,
+                        mouse_mods(m),
+                    );
+                    return Some(Gesture::TerminalForwarded {
+                        fp,
+                        autoscroll: None,
+                    });
+                }
+                if !fp.selecting {
+                    self.terminals[idx].start_selection_at(fp.press.0, fp.press.1);
+                    fp.selecting = true;
+                }
+                let dir = self.terminals[idx].drag_select_to(column, row);
+                let autoscroll =
+                    (dir != 0 && idx == self.active_terminal).then_some(TerminalSelectAutoScroll {
+                        dir,
+                        col: column,
+                        last: std::time::Instant::now(),
+                    });
+                Some(Gesture::TerminalForwarded { fp, autoscroll })
+            }
+            // Terminal drag-selection keeps extending even when the pointer
+            // leaves the pane: dragging past the top or bottom edge grows the
+            // selection through scrollback via edge auto-scroll.
+            Gesture::TerminalSelect { .. } => {
+                self.clear_click_trackers_if_moved(column, row);
+                let autoscroll =
+                    if self.focus == Pane::Terminal && self.terminal().selection().is_some() {
+                        let dir = self.terminal_mut().drag_select_to(column, row);
+                        (dir != 0).then_some(TerminalSelectAutoScroll {
+                            dir,
+                            col: column,
+                            last: std::time::Instant::now(),
+                        })
+                    } else {
+                        None
+                    };
+                Some(Gesture::TerminalSelect { autoscroll })
+            }
+        }
+    }
+
+    /// Finish a terminal press/drag release on the active pane: finalize the
+    /// selection, copy-on-select if enabled, open secret/annotation popups or
+    /// walk the prompt cursor on a plain click, and drop a zero-area anchor.
+    fn finish_terminal_release(&mut self, m: &MouseEvent, in_terminal: bool) {
+        if self.focus == Pane::Terminal {
+            self.terminal_mut().end_drag();
+        }
+        // Copy-on-select (VS Code's terminal.integrated.copyOnSelection,
+        // iTerm2's default): a finished terminal drag-selection lands
+        // on the clipboard without the explicit Cmd+C. Silent — this
+        // fires on every selection, so no status churn.
+        if self.copy_on_select
+            && self.focus == Pane::Terminal
+            && self.terminal().selection().is_some_and(|s| s.has_area())
+        {
+            let text = self.terminal_text_for_copy(self.terminal().selection_text());
+            if !text.is_empty() {
+                self.copy_where_pasted(&text);
+            }
+        }
+        // A plain click on a redacted span shows the real value in
+        // a popup (#360): the mask is paint-only, so this is the
+        // one way to read it without a reveal window. Checked
+        // before click-to-move, like the annotation popup: on the
+        // prompt row a masked token yields its value rather than a
+        // caret move, which is the useful answer for a secret.
+        if self.focus == Pane::Terminal
+            && !self.terminal().selection().is_some_and(|s| s.has_area())
+            && let Some(secret) = self.terminal().redacted_at(m.column, m.row)
+        {
+            if self.terminal().selection().is_some() {
+                self.terminal_mut().clear_selection();
+            }
+            self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+                secret,
+                (m.column, m.row),
+            ));
+            return;
+        }
+        // A plain click on an annotated span pops its note (checked
+        // before click-to-move so a note near the prompt is still
+        // readable).
+        if self.focus == Pane::Terminal
+            && !self.terminal().selection().is_some_and(|s| s.has_area())
+            && let Some((_, note)) = self.terminal().annotation_at(m.column, m.row)
+        {
+            // This early return skips the shared mouse-up tail, so
+            // drop the zero-area selection the mouse-down planted, or
+            // the clicked cell stays painted as a one-cell highlight.
+            if self.terminal().selection().is_some() {
+                self.terminal_mut().clear_selection();
+            }
+            self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+                note,
+                (m.column, m.row),
+            ));
+            return;
+        }
+        // Ghostty's click-to-move-cursor: a plain click (no drag
+        // selection, no reordering, program not tracking the mouse)
+        // on the shell's prompt row walks its cursor to the clicked
+        // cell with synthesized arrow keys. Pane-local input: a
+        // click is not typing, so broadcast never mirrors it.
+        if self.focus == Pane::Terminal
+            && self.terminal_copy_mode.is_none()
+            && !self.terminal().selection().is_some_and(|s| s.has_area())
+            && !self.terminal().mouse_reporting()
+            && let Some(bytes) = self.terminal().prompt_click_arrows(m.column, m.row)
+        {
+            self.terminal_mut().write_input(&bytes);
+        }
+        // A click without drag (zero-area selection) is silently dropped.
+        if in_terminal
+            && let Some(sel) = self.terminal().selection()
+            && !sel.has_area()
+        {
+            self.terminal_mut().clear_selection();
+        }
+    }
+
+    /// Finish a live `gesture` on left mouse-up.
+    fn release_gesture(
+        &mut self,
+        gesture: Gesture,
+        m: &MouseEvent,
+        in_editor: bool,
+        in_terminal: bool,
+    ) {
+        match gesture {
+            Gesture::Explorer(drag) => {
+                self.tree.drag_target = None;
+                if drag.armed {
+                    // Drag while Alt/Ctrl is held copies; default is move.
+                    let copy = drag.toggle_on_release
+                        || m.modifiers.contains(KeyModifiers::ALT)
+                        || m.modifiers.contains(KeyModifiers::CONTROL);
+                    let mode = if copy {
+                        ExplorerClipMode::Copy
+                    } else {
+                        ExplorerClipMode::Cut
+                    };
+                    if let Some(target_idx) = drag.target_idx {
+                        let target_dir = drop_target_dir(&self.tree, target_idx);
+                        self.move_or_copy_in_explorer(&target_dir, &drag.paths, mode);
+                    } else {
+                        self.status = String::from("Drop cancelled");
+                    }
+                } else if drag.toggle_on_release {
+                    // Stationary Alt/Ctrl-click: now perform the toggle.
+                    self.tree.toggle_mark(drag.start_idx);
+                }
+            }
+            Gesture::EditorLine(_) => {
+                if in_editor
+                    && let Some(sel) = self.editor.selection
+                    && !sel.has_area()
+                {
+                    self.editor.clear_selection();
+                }
+            }
+            // The release of a press that was forwarded to a tracking child
+            // goes to the same pane (#474), clamped to its grid like the drag.
+            // Aimed at the ORIGIN pane and never the active one: a click or a
+            // child-owned drag gets no copy-on-select, click-to-move,
+            // annotation or secret popup; a click-only drag that became
+            // croft's selection finalises on that pane (`end_drag`, then
+            // copy-on-select).
+            Gesture::TerminalForwarded { fp, .. } => {
+                if let Some(idx) = self.forwarded_pane_index(fp) {
+                    let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
+                    self.terminals[idx].report_mouse(
+                        MouseButtonKind::Left,
+                        MouseAction::Release,
+                        col,
+                        row,
+                        mouse_mods(m),
+                    );
+                    if fp.selecting {
+                        self.terminals[idx].end_drag();
+                        if self.copy_on_select
+                            && self.terminals[idx]
+                                .selection()
+                                .is_some_and(|s| s.has_area())
+                        {
+                            let text =
+                                self.terminal_text_for_copy(self.terminals[idx].selection_text());
+                            if !text.is_empty() {
+                                self.copy_where_pasted(&text);
+                            }
+                        }
+                    }
+                }
+            }
+            Gesture::TerminalSelect { .. } => {
+                self.finish_terminal_release(m, in_terminal);
+            }
+            Gesture::Splitter(_)
+            | Gesture::Minimap
+            | Gesture::Scrollbar(_)
+            | Gesture::EditorHScrollbar
+            | Gesture::BreakpointLane
+            | Gesture::Scrub
+            | Gesture::EditorTab(_)
+            | Gesture::TerminalPane(_) => {}
         }
     }
 
@@ -709,15 +1101,12 @@ impl App {
         }
         // So does a click (#1609), except on the message itself, which opens
         // its full text below.
-        let on_message = rect_contains(self.status_message_rect, m.column, m.row);
+        let on_message = rect_contains(self.status_hits.message, m.column, m.row);
         if matches!(m.kind, MouseEventKind::Down(_)) && !on_message {
             self.status_wide = false;
         }
         // A click means the user moved on from a pending shortcut prompt.
-        if matches!(m.kind, MouseEventKind::Down(_))
-            && (self.recording_shortcut.take().is_some()
-                | self.confirming_shortcut.take().is_some())
-        {
+        if matches!(m.kind, MouseEventKind::Down(_)) && self.shortcut_capture.take().is_some() {
             self.status = String::from("Shortcut unchanged");
         }
         // On-screen keyboard taps outrank every other gate - including the
@@ -822,20 +1211,24 @@ impl App {
         // The history scrubber's slider (#371): a press on the track seeks
         // there, and a drag that started on it keeps seeking wherever the
         // pointer goes, so the handle can be dragged off the row and back.
-        if self.scrubber.is_some() && !self.popup_open() {
-            let on_track = rect_contains(self.scrub_slider, m.column, m.row);
+        if self.scrub.scrubber.is_some() && !self.popup_open() {
+            let on_track = rect_contains(self.scrub.slider, m.column, m.row);
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left) if on_track => {
-                    self.scrub_dragging = true;
+                    self.gesture = Some(Gesture::Scrub);
                     self.scrub_seek_column(m.column);
                     return;
                 }
-                MouseEventKind::Drag(MouseButton::Left) if self.scrub_dragging => {
+                MouseEventKind::Drag(MouseButton::Left)
+                    if matches!(self.gesture, Some(Gesture::Scrub)) =>
+                {
                     self.scrub_seek_column(m.column);
                     return;
                 }
-                MouseEventKind::Up(MouseButton::Left) if self.scrub_dragging => {
-                    self.scrub_dragging = false;
+                MouseEventKind::Up(MouseButton::Left)
+                    if matches!(self.gesture, Some(Gesture::Scrub)) =>
+                {
+                    self.gesture = None;
                     return;
                 }
                 _ => {}
@@ -923,58 +1316,50 @@ impl App {
                 _ => {}
             }
         }
-        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
-            && self
-                .shortcuts_hit_rect
-                .is_some_and(|r| rect_contains(r, m.column, m.row))
-        {
-            self.open_shortcuts_modal();
-            return;
-        }
         // Clickable status-bar segments: encoding / EOL / language open a
         // "change" picker; the diagnostics counts jump to the PROBLEMS panel.
         if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
-            if rect_contains(self.status_language_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.language, m.column, m.row) {
                 self.open_status_language_menu(
-                    self.status_language_rect.x,
-                    self.status_language_rect.y,
+                    self.status_hits.language.x,
+                    self.status_hits.language.y,
                 );
                 return;
             }
-            if rect_contains(self.status_eol_rect, m.column, m.row) {
-                self.open_status_eol_menu(self.status_eol_rect.x, self.status_eol_rect.y);
+            if rect_contains(self.status_hits.eol, m.column, m.row) {
+                self.open_status_eol_menu(self.status_hits.eol.x, self.status_hits.eol.y);
                 return;
             }
-            if rect_contains(self.status_encoding_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.encoding, m.column, m.row) {
                 self.open_status_encoding_menu(
-                    self.status_encoding_rect.x,
-                    self.status_encoding_rect.y,
+                    self.status_hits.encoding.x,
+                    self.status_hits.encoding.y,
                 );
                 return;
             }
-            if rect_contains(self.status_position_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.position, m.column, m.row) {
                 self.open_go_to_line_prompt();
                 return;
             }
-            if rect_contains(self.status_indent_rect, m.column, m.row) {
-                self.open_status_indent_menu(self.status_indent_rect.x, self.status_indent_rect.y);
+            if rect_contains(self.status_hits.indent, m.column, m.row) {
+                self.open_status_indent_menu(self.status_hits.indent.x, self.status_hits.indent.y);
                 return;
             }
-            if rect_contains(self.status_codeql_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.codeql, m.column, m.row) {
                 self.cancel_codeql_run();
                 return;
             }
-            if rect_contains(self.status_offer_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.offer, m.column, m.row) {
                 if let Some(t) = self.update_toast.as_mut() {
                     t.open = !t.open;
                 }
                 return;
             }
-            if rect_contains(self.status_update_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.update, m.column, m.row) {
                 self.update_croft();
                 return;
             }
-            if rect_contains(self.status_diag_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.diagnostics, m.column, m.row) {
                 self.set_bottom_panel_tab(BottomPanelTab::Problems);
                 return;
             }
@@ -982,7 +1367,7 @@ impl App {
                 self.show_status_messages();
                 return;
             }
-            if rect_contains(self.status_agents_rect, m.column, m.row) {
+            if rect_contains(self.status_hits.agents, m.column, m.row) {
                 self.focus_agent_pane();
                 return;
             }
@@ -1116,6 +1501,7 @@ impl App {
             let current = std::mem::take(&mut self.editor);
             self.editor = self.editor_layout.refocus_to_dfs(current, target);
             self.focus_pane(Pane::Editor);
+            self.sync_run_debug_if_file_changed();
         }
 
         // Hit-test the side panel against the ACTIVE widget's last_area
@@ -1471,7 +1857,7 @@ impl App {
 
         // The wheel over a hover scrolls its text rather than dismissing it
         // (#1254): a long docstring's Returns/Raises sit below the box.
-        if let Some(popup) = self.hover_popup.as_mut()
+        if let Some(popup) = self.hover.popup.as_mut()
             && rect_contains(popup.last_area, m.column, m.row)
         {
             match m.kind {
@@ -1513,8 +1899,8 @@ impl App {
         // that is what lets a press-and-hold (touch) read the hover after
         // lifting the finger. Every other event dismisses it.
         if !matches!(m.kind, MouseEventKind::Up(_)) {
-            self.hover_popup = None;
-            self.hover_diagnostic = None;
+            self.hover.popup = None;
+            self.hover.diagnostic = None;
         }
         // Any click dismisses the tab tooltip (selecting/closing a tab,
         // or clicking elsewhere) so it can't linger over the new state.
@@ -1543,12 +1929,13 @@ impl App {
             {
                 // clear() before on_move(): a repeat tap on the same cell
                 // must restart the timer (on_move alone keys off cell change).
-                self.hover.clear();
+                self.hover.dwell.clear();
                 self.hover
+                    .dwell
                     .on_move(std::time::Instant::now(), m.column, m.row);
             }
             MouseEventKind::Up(_) => {}
-            _ => self.hover.clear(),
+            _ => self.hover.dwell.clear(),
         }
 
         // Termux: a tap in any editable area raises the on-screen keyboard,
@@ -1566,7 +1953,7 @@ impl App {
             self.osk = Some(osk);
             // The raise reflows the whole frame, so a dwell armed at the
             // pre-raise coordinates would resolve the wrong buffer cell.
-            self.hover.clear();
+            self.hover.dwell.clear();
         }
 
         match m.kind {
@@ -1742,7 +2129,8 @@ impl App {
                     // cleared whenever the panel is not painted, so a stale
                     // strip cannot deaden the seam later.
                     let on_strip = self
-                        .terminal_strip_rects
+                        .panel_hits
+                        .collapsed_strips
                         .iter()
                         .any(|r| rect_contains(*r, m.column, m.row));
                     if (m.column == x || m.column == x.saturating_sub(1))
@@ -1861,32 +2249,32 @@ impl App {
                 // win the hit-test before the splitter-drag handler claims the
                 // click (same precedence as the "[+]" / "[-]" buttons below).
                 // The panel's own controls share that row (#1980).
-                if rect_contains(self.panel_maximize_button, m.column, m.row) {
+                if rect_contains(self.panel_hits.maximize_button, m.column, m.row) {
                     self.toggle_terminal_maximize();
                     return;
                 }
-                if rect_contains(self.terminal_focus_button, m.column, m.row) {
+                if rect_contains(self.panel_hits.focus_button, m.column, m.row) {
                     self.focus_pane(Pane::Terminal);
                     self.toggle_terminal_pane_maximize();
                     return;
                 }
-                if rect_contains(self.problems_tab_rect, m.column, m.row) {
+                if rect_contains(self.panel_hits.problems_tab, m.column, m.row) {
                     self.set_bottom_panel_tab(BottomPanelTab::Problems);
                     return;
                 }
-                if rect_contains(self.output_tab_rect, m.column, m.row) {
+                if rect_contains(self.panel_hits.output_tab, m.column, m.row) {
                     self.set_bottom_panel_tab(BottomPanelTab::Output);
                     return;
                 }
-                if rect_contains(self.terminal_tab_rect, m.column, m.row) {
+                if rect_contains(self.panel_hits.terminal_tab, m.column, m.row) {
                     self.set_bottom_panel_tab(BottomPanelTab::Terminal);
                     return;
                 }
-                if rect_contains(self.ports_tab_rect, m.column, m.row) {
+                if rect_contains(self.panel_hits.ports_tab, m.column, m.row) {
                     self.set_bottom_panel_tab(BottomPanelTab::Ports);
                     return;
                 }
-                if rect_contains(self.captures_tab_rect, m.column, m.row) {
+                if rect_contains(self.panel_hits.captures_tab, m.column, m.row) {
                     self.set_bottom_panel_tab(BottomPanelTab::Captures);
                     return;
                 }
@@ -2001,7 +2389,8 @@ impl App {
                 // click. Each terminal pane has its own pair so the user
                 // can kill any pane, not only the active one.
                 if let Some(idx) = self
-                    .terminal_close_buttons
+                    .panel_hits
+                    .close_buttons
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2012,7 +2401,8 @@ impl App {
                     return;
                 }
                 if let Some(idx) = self
-                    .terminal_profile_buttons
+                    .panel_hits
+                    .profile_buttons
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2020,7 +2410,8 @@ impl App {
                     return;
                 }
                 if let Some(idx) = self
-                    .terminal_collapse_buttons
+                    .panel_hits
+                    .collapse_buttons
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2031,7 +2422,8 @@ impl App {
                 // splitter and the pane body below: anything that claims the
                 // click first makes a folded pane impossible to unfold.
                 if let Some(idx) = self
-                    .terminal_strip_rects
+                    .panel_hits
+                    .collapsed_strips
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2039,7 +2431,8 @@ impl App {
                     return;
                 }
                 if let Some(idx) = self
-                    .terminal_rail_rects
+                    .panel_hits
+                    .rail_rows
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2047,11 +2440,12 @@ impl App {
                     self.focus_pane(Pane::Terminal);
                     // Holding the press arms a drag-reorder: crossing other
                     // rail rows live-moves this terminal between them.
-                    self.terminal_drag_from = Some(idx);
+                    self.gesture = Some(Gesture::TerminalPane(idx));
                     return;
                 }
                 if let Some(idx) = self
-                    .terminal_label_rects
+                    .panel_hits
+                    .pane_labels
                     .iter()
                     .position(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2061,11 +2455,12 @@ impl App {
                     // like a click into its body would.
                     self.active_terminal = idx;
                     self.focus_pane(Pane::Terminal);
-                    self.terminal_drag_from = Some(idx);
+                    self.gesture = Some(Gesture::TerminalPane(idx));
                     return;
                 }
                 if self
-                    .terminal_add_buttons
+                    .panel_hits
+                    .add_buttons
                     .iter()
                     .any(|r| rect_contains(*r, m.column, m.row))
                 {
@@ -2137,7 +2532,7 @@ impl App {
                     self.tree_click.clear();
                     return;
                 }
-                if rect_contains(self.minimap_img_rect, m.column, m.row) {
+                if rect_contains(self.minimap.img_rect, m.column, m.row) {
                     self.focus_pane(Pane::Editor);
                     self.minimap_scroll_to_row(m.row);
                     self.gesture = Some(Gesture::Minimap);
@@ -2580,7 +2975,6 @@ impl App {
                         if has_shift {
                             self.tree.extend_to(idx);
                             self.tree_click.clear();
-                            self.tree_drag = None;
                             return;
                         }
                         // Alt/Ctrl-click: defer the toggle until mouse-up so a
@@ -2595,14 +2989,14 @@ impl App {
                             if !drag_paths.iter().any(|p| p == &path_clicked) {
                                 drag_paths.push(path_clicked);
                             }
-                            self.tree_drag = Some(ExplorerDrag {
+                            self.gesture = Some(Gesture::Explorer(ExplorerDrag {
                                 paths: drag_paths,
                                 target_idx: None,
                                 armed: false,
                                 started_at: (now, m.column, m.row),
                                 start_idx: idx,
                                 toggle_on_release: true,
-                            });
+                            }));
                             return;
                         }
                         // Plain click: if the row is already in the marked set,
@@ -2620,7 +3014,6 @@ impl App {
                             self.tree.nodes.get(idx).is_some_and(|node| node.is_dir);
                         if clicked_is_dir && is_double {
                             self.tree_click.clear();
-                            self.tree_drag = None;
                             return;
                         }
                         // Arm a potential drag-source. Movement off this cell
@@ -2628,14 +3021,14 @@ impl App {
                         // a stationary release keeps the click semantics.
                         let drag_paths = self.tree.action_paths();
                         if !drag_paths.is_empty() {
-                            self.tree_drag = Some(ExplorerDrag {
+                            self.gesture = Some(Gesture::Explorer(ExplorerDrag {
                                 paths: drag_paths,
                                 target_idx: None,
                                 armed: false,
                                 started_at: (now, m.column, m.row),
                                 start_idx: idx,
                                 toggle_on_release: false,
-                            });
+                            }));
                         }
                         if let Some(path) = self.tree.activate() {
                             let result = if is_double {
@@ -2669,7 +3062,7 @@ impl App {
                     }
                 } else if in_editor_pane && !in_editor {
                     let crumb = self.editor.breadcrumb_index_at(m.column, m.row);
-                    if let Some(i) = crumb.filter(|_| self.scrub_view.is_none()) {
+                    if let Some(i) = crumb.filter(|_| self.scrub.view.is_none()) {
                         // A crumb opens its picker (#1608): a folder's
                         // entries, the file's folder, or the symbol's
                         // siblings.
@@ -2708,7 +3101,7 @@ impl App {
                             self.sync_open_file_poll_mtime();
                         }
                         // A drag from here reorders the tab (#1565).
-                        self.editor_tab_drag_from = Some(idx);
+                        self.gesture = Some(Gesture::EditorTab(idx));
                         self.poke_cursor();
                     }
                 } else if in_editor {
@@ -2969,8 +3362,9 @@ impl App {
                     if m.modifiers.is_empty()
                         && self.editor.line_number_line_at(m.column, m.row).is_some()
                     {
-                        self.editor_line_drag =
-                            Some(self.editor.select_lines_at(None, m.column, m.row));
+                        self.gesture = Some(Gesture::EditorLine(
+                            self.editor.select_lines_at(None, m.column, m.row),
+                        ));
                         self.editor_click.clear();
                         self.poke_cursor();
                         return;
@@ -3004,8 +3398,9 @@ impl App {
                     {
                         // A third click selects the whole line (#1570); a
                         // drag from it extends line by line.
-                        self.editor_line_drag =
-                            Some(self.editor.select_lines_at(None, m.column, m.row));
+                        self.gesture = Some(Gesture::EditorLine(
+                            self.editor.select_lines_at(None, m.column, m.row),
+                        ));
                         self.editor_click.clear();
                     } else if is_double {
                         self.editor.select_word_at(m.column, m.row);
@@ -3043,7 +3438,7 @@ impl App {
                     // itself (#474): an SGR/X10 press now, motion under
                     // 1002/1003 as the drag goes, and the release on
                     // mouse-up, all aimed at THIS pane via
-                    // `terminal_pointer_forwarded`. Shift is the bypass,
+                    // `Gesture::TerminalForwarded`. Shift is the bypass,
                     // the same one the wheel has: croft's own selection when
                     // held. `report_mouse` is the whole gate -- it declines
                     // when the child is not tracking or the cell is on the
@@ -3066,10 +3461,13 @@ impl App {
                     {
                         self.terminal_mut().clear_selection();
                         self.editor.clear_selection();
-                        self.terminal_pointer_forwarded = Some(ForwardedPointer {
-                            pane: self.terminals[idx].uid(),
-                            press: (m.column, m.row),
-                            selecting: false,
+                        self.gesture = Some(Gesture::TerminalForwarded {
+                            fp: ForwardedPointer {
+                                pane: self.terminals[idx].uid(),
+                                press: (m.column, m.row),
+                                selecting: false,
+                            },
+                            autoscroll: None,
                         });
                         self.terminal_click.clear();
                         return;
@@ -3081,6 +3479,7 @@ impl App {
                         && self.terminal().selection().is_some()
                     {
                         self.terminal_mut().extend_selection_to(m.column, m.row);
+                        self.gesture = Some(Gesture::TerminalSelect { autoscroll: None });
                         self.terminal_click.clear();
                         return;
                     }
@@ -3104,131 +3503,17 @@ impl App {
                         self.terminal_click
                             .record(now, m.column, m.row, m.modifiers);
                     }
+                    if self.terminal().selection().is_some() {
+                        self.gesture = Some(Gesture::TerminalSelect { autoscroll: None });
+                    }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                // Tab drag (#1565): live reorder, as the terminal panes below
-                // do. Crossing another tab of the same bar moves the dragged
-                // tab there; it stays active and the drag follows it.
-                if let Some(from) = self.editor_tab_drag_from {
-                    if let Some(to) = self.editor.tab_at(m.column, m.row)
-                        && to != from
-                        && let Some(at) = self.editor.move_tab(from, to)
-                    {
-                        self.editor_tab_drag_from = Some(at);
-                        self.poke_cursor();
-                    }
+                if let Some(gesture) = self.gesture.take() {
+                    self.gesture = self.drag_gesture(gesture, &m, in_editor, in_tree);
                     return;
                 }
-                if let Some(from) = self.terminal_drag_from {
-                    // Live reorder: the moment the pointer crosses another
-                    // pane (side-by-side) or rail row (maximize mode), the
-                    // dragged terminal moves there and the drag follows it.
-                    // No ghost or indicator needed - the panes themselves
-                    // rearrange under the pointer, and `move_terminal` keeps
-                    // the dragged pane active.
-                    let target = if self.terminal_pane_maximized && self.terminals.len() > 1 {
-                        self.terminal_rail_rects
-                            .iter()
-                            .position(|r| rect_contains(*r, m.column, m.row))
-                    } else {
-                        self.terminal_at_pos(m.column, m.row)
-                    };
-                    if let Some(to) = target
-                        && to != from
-                    {
-                        self.move_terminal(from, to);
-                        self.terminal_drag_from = Some(to);
-                    }
-                    return;
-                }
-                if let Some(gesture) = self.gesture.clone() {
-                    self.drag_gesture(gesture, m.column, m.row);
-                    return;
-                }
-                // Some terminals emit a Drag at the same cell as the Down even
-                // when the user hasn't actually dragged. Only forget the prior
-                // click when the pointer has truly moved off that cell.
-                self.editor_click.clear_if_moved(m.column, m.row);
-                self.tree_click.clear_if_moved(m.column, m.row);
-                self.terminal_click.clear_if_moved(m.column, m.row);
-                // The modified tracker gets the same cancellation. It was left
-                // out when it was added, so a bound `ctrl+double_click` fired
-                // across a drag where the built-in double correctly did not —
-                // the one tracker not on this list behaved differently from
-                // every other one for no reason a user could discover.
-                self.modified_click.clear_if_moved(m.column, m.row);
-                // A drag after a press that went to a mouse-tracking child
-                // (#474) belongs to whoever can use it. A child that asked
-                // for motion (1002/1003) gets it, at the pane that got the
-                // press, clamped to that pane's grid so a pointer that
-                // wanders out reports the edge cell instead of vanishing. A
-                // child that asked only for clicks (1000: Claude Code) has
-                // no use for a drag, so the drag is croft's text selection,
-                // anchored at the PRESS cell on its first motion so nothing
-                // is lost by the press having been forwarded, then extended
-                // here -- on the ORIGIN pane, found by uid, not through
-                // `terminal_mut()`: Cmd+] can move the active pane while the
-                // button is held, and the generic drag path below would then
-                // extend the wrong pane's selection and leave this one at its
-                // one-cell anchor. Edge auto-scroll is armed only while the
-                // origin is still the active pane, because the tick that
-                // services it scrolls the active one. The child still gets
-                // the release either way. A gesture whose pane is gone ends
-                // here with nothing to deliver.
-                if let Some(fp) = self.terminal_pointer_forwarded {
-                    let Some(idx) = self.forwarded_pane_index(fp) else {
-                        self.terminal_pointer_forwarded = None;
-                        self.terminal_select_autoscroll = None;
-                        return;
-                    };
-                    if self.terminals[idx].mouse_motion_reporting() {
-                        let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
-                        // Motion reporting was just checked, so the verdict
-                        // is known; `let _` says "already decided", not
-                        // "ignored". The encoder re-checks the same modes
-                        // as its own guard; the two are intentional.
-                        let _ = self.terminals[idx].report_mouse(
-                            MouseButtonKind::Left,
-                            MouseAction::Motion,
-                            col,
-                            row,
-                            mouse_mods(&m),
-                        );
-                        return;
-                    }
-                    if !fp.selecting {
-                        self.terminals[idx].start_selection_at(fp.press.0, fp.press.1);
-                        self.terminal_pointer_forwarded = Some(ForwardedPointer {
-                            selecting: true,
-                            ..fp
-                        });
-                    }
-                    let dir = self.terminals[idx].drag_select_to(m.column, m.row);
-                    self.terminal_select_autoscroll = (dir != 0 && idx == self.active_terminal)
-                        .then_some(TerminalSelectAutoScroll {
-                            dir,
-                            col: m.column,
-                            last: std::time::Instant::now(),
-                        });
-                    return;
-                }
-                // Terminal drag-selection is handled before the per-pane
-                // branches so it keeps extending even when the pointer
-                // leaves the pane: dragging past the bottom edge is how the
-                // user grows a selection down through scrollback. The
-                // returned direction arms edge auto-scroll (serviced each
-                // main-loop tick); a pointer back inside the pane disarms it.
-                if self.focus == Pane::Terminal && self.terminal().selection().is_some() {
-                    let dir = self.terminal_mut().drag_select_to(m.column, m.row);
-                    self.terminal_select_autoscroll =
-                        (dir != 0).then_some(TerminalSelectAutoScroll {
-                            dir,
-                            col: m.column,
-                            last: std::time::Instant::now(),
-                        });
-                    return;
-                }
+                self.clear_click_trackers_if_moved(m.column, m.row);
                 if in_editor {
                     if self.editor.diff.is_some() {
                         let last_inner = self.editor.last_inner;
@@ -3257,34 +3542,15 @@ impl App {
                         self.poke_cursor();
                         return;
                     }
-                    if let Some(anchor) = self.editor_line_drag {
-                        self.editor.select_lines_at(Some(anchor), m.column, m.row);
-                        self.poke_cursor();
-                        return;
-                    }
                     self.editor.mouse_drag(m.column, m.row);
                     self.poke_cursor();
                 } else if in_tree {
                     match self.sidebar_view {
                         SidebarView::Explorer => {
-                            // Promote to a real drag-and-drop the moment the
-                            // pointer leaves the initiating cell.
-                            if let Some(drag) = self.tree_drag.as_mut() {
-                                let (_, sx, sy) = drag.started_at;
-                                if m.column != sx || m.row != sy {
-                                    drag.armed = true;
-                                }
-                                if drag.armed {
-                                    drag.target_idx =
-                                        drag_target_index(&self.tree, m.row, &drag.paths);
-                                    self.tree.drag_target = drag.target_idx;
-                                }
-                            }
-                            // While not dragging, treat continued movement as a
-                            // range-extend from the initial anchor — just like
-                            // VS Code's drag-to-select.
-                            if self.tree_drag.as_ref().is_none_or(|d| !d.armed)
-                                && self.tree.sticky_row_at(m.row).is_none()
+                            // While not dragging a file, treat continued
+                            // movement as a range-extend from the initial
+                            // anchor — just like VS Code's drag-to-select.
+                            if self.tree.sticky_row_at(m.row).is_none()
                                 && let Some(idx) = self.tree.node_at_y(m.row)
                             {
                                 // Never extend the selection onto rows the
@@ -3305,185 +3571,25 @@ impl App {
                         | SidebarView::Testing
                         | SidebarView::CodeQL => {}
                     }
-                } else if in_terminal {
-                    self.terminal_mut().extend_selection_to(m.column, m.row);
-                } else if self.tree_drag.is_some() {
-                    // Pointer dragged outside the tree pane: still keep the drag
-                    // alive so dropping back inside lands; just clear the drop
-                    // highlight so the user knows nothing will happen here.
-                    if let Some(drag) = self.tree_drag.as_mut() {
-                        drag.target_idx = None;
-                    }
-                    self.tree.drag_target = None;
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.editor_tab_drag_from = None;
-                self.editor_line_drag = None;
-                // The release of a press that was forwarded to a tracking
-                // child goes to the same pane (#474), clamped to its grid
-                // like the drag. `report_mouse` may decline if the child
-                // dropped tracking mid-press, which is the child's own
-                // choice; there is nothing croft should do with the release
-                // instead. The pane is found by uid, so one closed under
-                // the held button is simply gone rather than mistaken for
-                // its neighbour. The whole gesture ends here, aimed at the
-                // ORIGIN pane and never the active one: a click, or a drag
-                // the child asked for, gets no copy-on-select, click-to-move,
-                // annotation or secret popup; a drag the Drag arm turned into
-                // croft's selection is finalised on that pane (`end_drag`,
-                // then copy-on-select), the same tail the ordinary mouse-up
-                // below runs for the active pane.
-                if let Some(fp) = self.terminal_pointer_forwarded.take() {
-                    if let Some(idx) = self.forwarded_pane_index(fp) {
-                        let (col, row) = self.terminals[idx].clamp_to_grid(m.column, m.row);
-                        self.terminals[idx].report_mouse(
-                            MouseButtonKind::Left,
-                            MouseAction::Release,
-                            col,
-                            row,
-                            mouse_mods(&m),
-                        );
-                        if fp.selecting {
-                            self.terminals[idx].end_drag();
-                            if self.copy_on_select
-                                && self.terminals[idx]
-                                    .selection()
-                                    .is_some_and(|s| s.has_area())
-                            {
-                                let text = self
-                                    .terminal_text_for_copy(self.terminals[idx].selection_text());
-                                if !text.is_empty() {
-                                    self.copy_where_pasted(&text);
-                                }
-                            }
-                        }
-                    }
-                    self.terminal_select_autoscroll = None;
+                if let Some(gesture) = self.gesture.take() {
+                    self.release_gesture(gesture, &m, in_editor, in_terminal);
                     return;
                 }
-                // Releasing the button ends any terminal edge auto-scroll
-                // and finalizes a drag-selection (the alt-screen content
-                // anchor is captured at release).
-                self.terminal_select_autoscroll = None;
                 if self.focus == Pane::Terminal {
-                    self.terminal_mut().end_drag();
+                    self.finish_terminal_release(&m, in_terminal);
                 }
-                // Copy-on-select (VS Code's terminal.integrated.copyOnSelection,
-                // iTerm2's default): a finished terminal drag-selection lands
-                // on the clipboard without the explicit Cmd+C. Silent — this
-                // fires on every selection, so no status churn.
-                if self.copy_on_select
-                    && self.focus == Pane::Terminal
-                    && self.terminal().selection().is_some_and(|s| s.has_area())
-                {
-                    let text = self.terminal_text_for_copy(self.terminal().selection_text());
-                    if !text.is_empty() {
-                        self.copy_where_pasted(&text);
-                    }
-                }
-                // A plain click on a redacted span shows the real value in
-                // a popup (#360): the mask is paint-only, so this is the
-                // one way to read it without a reveal window. Checked
-                // before click-to-move, like the annotation popup: on the
-                // prompt row a masked token yields its value rather than a
-                // caret move, which is the useful answer for a secret.
-                if self.focus == Pane::Terminal
-                    && !self.terminal().selection().is_some_and(|s| s.has_area())
-                    && let Some(secret) = self.terminal().redacted_at(m.column, m.row)
-                {
-                    self.terminal_drag_from = None;
-                    if self.terminal().selection().is_some() {
-                        self.terminal_mut().clear_selection();
-                    }
-                    self.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
-                        secret,
-                        (m.column, m.row),
-                    ));
-                    return;
-                }
-                // A plain click on an annotated span pops its note (checked
-                // before click-to-move so a note near the prompt is still
-                // readable).
-                if self.focus == Pane::Terminal
-                    && !self.terminal().selection().is_some_and(|s| s.has_area())
-                    && let Some((_, note)) = self.terminal().annotation_at(m.column, m.row)
-                {
-                    // This early return skips the shared mouse-up tail, so
-                    // run its cleanup here too: drop the pane-drag latch and
-                    // the zero-area selection the mouse-down planted, or the
-                    // clicked cell stays painted as a one-cell highlight.
-                    self.terminal_drag_from = None;
-                    if self.terminal().selection().is_some() {
-                        self.terminal_mut().clear_selection();
-                    }
-                    self.hover_popup = Some(crate::widgets::hover_popup::HoverPopup::new(
-                        note,
-                        (m.column, m.row),
-                    ));
-                    return;
-                }
-                // Ghostty's click-to-move-cursor: a plain click (no drag
-                // selection, no reordering, program not tracking the mouse)
-                // on the shell's prompt row walks its cursor to the clicked
-                // cell with synthesized arrow keys. Pane-local input: a
-                // click is not typing, so broadcast never mirrors it.
-                if self.focus == Pane::Terminal
-                    && self.terminal_drag_from.is_none()
-                    && self.terminal_copy_mode.is_none()
-                    && !self.terminal().selection().is_some_and(|s| s.has_area())
-                    && !self.terminal().mouse_reporting()
-                    && let Some(bytes) = self.terminal().prompt_click_arrows(m.column, m.row)
-                {
-                    self.terminal_mut().write_input(&bytes);
-                }
-                // Releasing ends a pane drag-reorder; the order is already
-                // final because the reorder is live during the drag.
-                self.terminal_drag_from = None;
                 // Finish a column (box) selection, keeping the carets it built.
                 if self.editor.box_selecting() {
                     self.editor.end_box_select();
                     return;
                 }
-                if self.gesture.take().is_some() {
-                    return;
-                }
-                if let Some(drag) = self.tree_drag.take() {
-                    self.tree.drag_target = None;
-                    if drag.armed {
-                        // Drag while Alt/Ctrl is held copies; default is move.
-                        let copy = drag.toggle_on_release
-                            || m.modifiers.contains(KeyModifiers::ALT)
-                            || m.modifiers.contains(KeyModifiers::CONTROL);
-                        let mode = if copy {
-                            ExplorerClipMode::Copy
-                        } else {
-                            ExplorerClipMode::Cut
-                        };
-                        if let Some(target_idx) = drag.target_idx {
-                            let target_dir = drop_target_dir(&self.tree, target_idx);
-                            self.move_or_copy_in_explorer(&target_dir, &drag.paths, mode);
-                        } else {
-                            self.status = String::from("Drop cancelled");
-                        }
-                        return;
-                    }
-                    if drag.toggle_on_release {
-                        // Stationary Alt/Ctrl-click: now perform the toggle.
-                        self.tree.toggle_mark(drag.start_idx);
-                        return;
-                    }
-                }
                 // Mouse-up never auto-copies. The selection stays highlighted
                 // so the user can hit Cmd/Ctrl+C themselves; a click without
                 // drag (zero-area selection) is silently dropped.
-                if in_terminal {
-                    if let Some(sel) = self.terminal().selection()
-                        && !sel.has_area()
-                    {
-                        self.terminal_mut().clear_selection();
-                    }
-                } else if in_editor
+                if in_editor
                     && let Some(sel) = self.editor.selection
                     && !sel.has_area()
                 {
@@ -3534,7 +3640,7 @@ impl App {
                         self.editor.scroll_down(3);
                     }
                 } else if self.scroll_inactive_group_at(m.column, m.row, 3) {
-                } else if rect_contains(self.terminal_rail_area, m.column, m.row) {
+                } else if rect_contains(self.panel_hits.rail, m.column, m.row) {
                     // The rail is its own scrollable list, like VS Code's
                     // terminal tabs. Paint clamps the offset.
                     self.terminal_rail_scroll = self.terminal_rail_scroll.saturating_add(1);
@@ -3610,7 +3716,7 @@ impl App {
                         self.editor.scroll_up(3);
                     }
                 } else if self.scroll_inactive_group_at(m.column, m.row, -3) {
-                } else if rect_contains(self.terminal_rail_area, m.column, m.row) {
+                } else if rect_contains(self.panel_hits.rail, m.column, m.row) {
                     self.terminal_rail_scroll = self.terminal_rail_scroll.saturating_sub(1);
                 } else if let Some(idx) = terminal_hit {
                     let shift = m.modifiers.contains(KeyModifiers::SHIFT);

@@ -8,7 +8,7 @@ impl App {
     /// file — the inlay fan-out, seq gate included. Links change no
     /// pixels, so this never asks for a redraw.
     pub fn drain_lsp_document_links(&mut self) {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return;
         };
         let mut updates = Vec::new();
@@ -70,29 +70,13 @@ impl App {
             self.status = String::from("Malformed file link");
             return;
         }
-        // Deliberately NOT delegated to `open_detected_url`, despite the
-        // duplicated guard below: that path first probes `diff://` and
-        // `editor_file_uri`, which resolves `vscode://file/<path>` (and the
-        // Cursor/Windsurf/Zed schemes) into a file open. A terminal link is
-        // text the user's own program printed; a document link's target is
-        // chosen by the language server, so letting it name an editor URI
-        // would hand a server the ability to open arbitrary paths from a
-        // click on unrelated-looking text.
-        let scheme_ok = lower.starts_with("http://") || lower.starts_with("https://");
-        if !scheme_ok {
-            self.status = format!("Refused to open non-web link: {target}");
-            return;
-        }
-        // Web link on a remote session: the relay can put it in front of the
-        // user's own browser, exactly like a terminal link.
-        if self.drop_relay_active() || is_remote_session() {
-            self.open_detected_url(target);
-            return;
-        }
-        self.status = match open_url(target) {
-            Ok(()) => format!("Opened {target}"),
-            Err(e) => format!("Open link failed: {e}"),
-        };
+        // Deliberately NOT delegated to `open_detected_url`: that path first
+        // probes `diff://` and `editor_file_uri`, which resolves
+        // `vscode://file/<path>` (and the Cursor/Windsurf/Zed schemes) into a
+        // file open. A terminal link is text the user's own program printed; a
+        // document link's target is chosen by the language server, so it goes
+        // straight to `open_web_url`, which only admits `http(s)://`.
+        self.open_web_url(target, WebOpenOpts::default());
     }
 
     /// Drain the LSP fold-span replies (#254) into every editor showing
@@ -100,7 +84,7 @@ impl App {
     /// a server that answers before indexing (or lacks real spans) never
     /// erases the indentation/region fallback — the outline's guard.
     pub fn drain_lsp_folding_ranges(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         let mut updates = Vec::new();
@@ -109,7 +93,7 @@ impl App {
         }
         let mut changed = false;
         for u in updates {
-            if self.lsp_last_seen.get(&u.path) != Some(&u.seq) {
+            if self.lsp.last_seen.get(&u.path) != Some(&u.seq) {
                 continue;
             }
             if u.ranges.is_empty() {
@@ -129,7 +113,7 @@ impl App {
     /// file — the inlay-hints fan-out, seq gate included. An empty batch
     /// clears the swatches (a stylesheet that lost its last color).
     pub fn drain_lsp_document_colors(&mut self) -> bool {
-        let Some(lsp) = self.lsp.as_ref() else {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
             return false;
         };
         let mut updates = Vec::new();
@@ -161,7 +145,7 @@ impl App {
             return;
         };
         let seq = self.editor.edit_seq;
-        let Some(lsp) = self.lsp.as_mut() else {
+        let Some(lsp) = self.lsp.manager.as_mut() else {
             self.status = String::from("No language server for this file");
             return;
         };
@@ -180,7 +164,7 @@ impl App {
     pub fn drain_lsp_color_presentations(&mut self) -> bool {
         let mut results = Vec::new();
         {
-            let Some(lsp) = self.lsp.as_ref() else {
+            let Some(lsp) = self.lsp.manager.as_ref() else {
                 return false;
             };
             while let Some(r) = lsp.drain_color_presentations() {

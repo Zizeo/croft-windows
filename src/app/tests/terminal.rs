@@ -1339,6 +1339,130 @@ fn cmd_k_i_broadcasts_input_to_every_pane_with_confirm_and_auto_off() {
     );
 }
 
+/// #1107: Broadcast input must never deliver keystrokes or pastes into hidden
+/// terminal panes (collapsed strips or panes hidden behind a maximized pane),
+/// and the confirm/status counts must match the visible receiving panes.
+#[cfg(unix)]
+#[test]
+fn broadcast_input_skips_collapsed_and_maximized_hidden_panes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mk = || {
+        crate::widgets::terminal::PtyTerminal::new_running(
+            "/bin/sh",
+            &[
+                String::from("-c"),
+                String::from("while IFS= read -r line; do echo got-$line; done"),
+            ],
+            tmp.path(),
+        )
+        .unwrap()
+    };
+    app.terminals[0] = mk();
+    app.terminals.push(mk());
+    app.terminals.push(mk());
+    app.active_terminal = 0;
+    app.focus_pane(Pane::Terminal);
+
+    // Collapse pane 2: only panes 0 and 1 are visible.
+    app.terminals[2].collapsed = true;
+    assert_eq!(app.broadcast_target_count(), 2);
+
+    // Enable broadcast input: confirm succeeds for the 2 visible panes.
+    app.toggle_broadcast_input();
+    assert!(app.pending_broadcast_enable);
+    app.confirm_pending_broadcast();
+    assert!(app.broadcast_input);
+    assert!(
+        app.status.contains("2 panes"),
+        "expected visible pane count in status, got: {}",
+        app.status
+    );
+    assert!(app.pane_receives_broadcast(0, 0));
+    assert!(app.pane_receives_broadcast(1, 0));
+    assert!(
+        !app.pane_receives_broadcast(2, 0),
+        "collapsed pane must not receive broadcast"
+    );
+
+    // Keystrokes and pastes reach panes 0 and 1, never collapsed pane 2.
+    for c in ['o', 'k'] {
+        app.handle_terminal_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_terminal_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "visible panes to receive broadcast keystrokes",
+        || {
+            app.terminals[0]
+                .grid_lines()
+                .0
+                .iter()
+                .any(|l| l.contains("got-ok"))
+                && app.terminals[1]
+                    .grid_lines()
+                    .0
+                    .iter()
+                    .any(|l| l.contains("got-ok"))
+        },
+    );
+    assert!(
+        !app.terminals[2]
+            .grid_lines()
+            .0
+            .iter()
+            .any(|l| l.contains("got-ok")),
+        "collapsed pane 2 must not receive broadcast keystrokes"
+    );
+
+    // Maximize pane 0: panes 1 and 2 are hidden behind it, so neither receives
+    // broadcast keystrokes or pastes.
+    app.terminal_pane_maximized = true;
+    assert_eq!(app.broadcast_target_count(), 1);
+    assert!(app.pane_receives_broadcast(0, 0));
+    assert!(!app.pane_receives_broadcast(1, 0));
+    assert!(!app.pane_receives_broadcast(2, 0));
+
+    app.paste_terminal_input_now(b"maxonly\n");
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "maximized active pane to receive paste",
+        || {
+            app.terminals[0]
+                .grid_lines()
+                .0
+                .iter()
+                .any(|l| l.contains("got-maxonly"))
+        },
+    );
+    assert!(
+        !app.terminals[1]
+            .grid_lines()
+            .0
+            .iter()
+            .any(|l| l.contains("got-maxonly")),
+        "pane hidden behind maximized pane must not receive broadcast paste"
+    );
+    assert!(
+        !app.terminals[2]
+            .grid_lines()
+            .0
+            .iter()
+            .any(|l| l.contains("got-maxonly")),
+        "collapsed pane must not receive broadcast paste"
+    );
+
+    // Turning off broadcast and trying to re-enable while maximized is refused
+    // because fewer than two panes are visible.
+    app.toggle_broadcast_input();
+    assert!(!app.broadcast_input);
+    app.toggle_broadcast_input();
+    assert!(
+        !app.pending_broadcast_enable,
+        "broadcast enable must be refused when only one pane is visible"
+    );
+    assert!(app.status.contains("two visible terminal panes"));
+}
 #[cfg(unix)]
 #[test]
 fn trigger_hits_surface_in_the_status_bar_via_the_drain_tick() {
@@ -3111,7 +3235,7 @@ fn copy_output_off_a_relay_session_writes_this_machines_clipboard() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let (mut app, deco) = app_with_one_finished_command(tmp.path());
-    assert!(!app.is_relay_session);
+    assert!(!app.session.is_relay_session());
     let log = with_relay_home(home.path(), || {
         app.copy_command_output(0, deco);
         app.relay_log_path().expect("relay log path derivable")
@@ -3207,22 +3331,104 @@ fn each_terminal_paints_its_own_add_close_buttons_when_multiple_open() {
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     assert_eq!(
-        app.terminal_add_buttons.len(),
+        app.panel_hits.add_buttons.len(),
         3,
         "each terminal pane must record its own [+] hit rect"
     );
     assert_eq!(
-        app.terminal_close_buttons.len(),
+        app.panel_hits.close_buttons.len(),
         3,
         "each terminal pane must record its own [-] hit rect when more than one is open"
     );
     // Distinct columns: the buttons must sit on different panes.
-    let xs: std::collections::HashSet<u16> = app.terminal_add_buttons.iter().map(|r| r.x).collect();
+    let xs: std::collections::HashSet<u16> =
+        app.panel_hits.add_buttons.iter().map(|r| r.x).collect();
     assert_eq!(
         xs.len(),
         3,
         "add-button rects must be on three distinct columns"
     );
+}
+
+/// A frame that stops drawing the panel's panes or the panel itself leaves
+/// none of what it drew clickable: those cells now belong to whatever is
+/// drawn there, the PROBLEMS view or the editor.
+#[test]
+fn a_frame_without_the_terminal_panes_or_the_panel_leaves_none_of_their_buttons_clickable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.split_terminal().unwrap();
+    app.split_terminal().unwrap();
+    app.terminal_pane_maximized = true;
+    let backend = ratatui::backend::TestBackend::new(180, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let hits = &app.panel_hits;
+    assert!(!hits.terminal_tab.is_empty() && !hits.maximize_button.is_empty());
+    assert!(
+        !hits.focus_button.is_empty(),
+        "three panes have the focus-mode button"
+    );
+    assert!(
+        !hits.rail.is_empty() && hits.rail_rows.len() == 3,
+        "the rail lists all three"
+    );
+    assert_eq!(hits.add_buttons.len(), 3, "one [+] slot per pane");
+
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    term.draw(|f| app.render(f)).unwrap();
+    let hits = &app.panel_hits;
+    assert!(!hits.problems_tab.is_empty(), "the tab row is still drawn");
+    assert!(
+        hits.focus_button.is_empty(),
+        "focus mode is a TERMINAL-tab button"
+    );
+    assert!(
+        hits.rail.is_empty() && hits.rail_rows.is_empty(),
+        "no rail behind PROBLEMS"
+    );
+    for (name, list) in [
+        ("add", &hits.add_buttons),
+        ("profile", &hits.profile_buttons),
+        ("close", &hits.close_buttons),
+        ("label", &hits.pane_labels),
+        ("collapse", &hits.collapse_buttons),
+        ("strip", &hits.collapsed_strips),
+    ] {
+        assert!(
+            list.is_empty(),
+            "no {name} button behind PROBLEMS: {list:?}"
+        );
+    }
+
+    app.show_terminal = false;
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.panel_hits,
+        PanelHitAreas::default(),
+        "nothing of a hidden panel"
+    );
+}
+
+/// A frame without the status bar leaves none of its items clickable: the
+/// row is the editor's or the panel's now.
+#[test]
+fn a_frame_without_the_status_bar_leaves_none_of_its_items_clickable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.status = "Saved".into();
+    let backend = ratatui::backend::TestBackend::new(120, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(!app.status_hits.message.is_empty(), "the message is drawn");
+    assert!(
+        !app.status_hits.diagnostics.is_empty(),
+        "the counts are drawn"
+    );
+
+    app.status_bar_visible = false;
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.status_hits, StatusHitAreas::default());
 }
 
 #[test]
@@ -3234,7 +3440,7 @@ fn clicking_restore_button_returns_to_split_layout() {
     let backend = ratatui::backend::TestBackend::new(180, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let r = app.terminal_focus_button;
+    let r = app.panel_hits.focus_button;
     assert!(r.width > 0, "the panel row paints a restore button");
     app.handle_mouse(crossterm::event::MouseEvent {
         kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -3252,7 +3458,7 @@ fn clicking_restore_button_returns_to_split_layout() {
         "all panes are visible again after restore"
     );
     assert!(
-        app.terminal_rail_rects.is_empty(),
+        app.panel_hits.rail_rows.is_empty(),
         "the rail disappears with the split restored"
     );
 }
@@ -5360,9 +5566,9 @@ fn typing_into_an_unattached_pane_of_a_live_file_is_gated_not_wiped() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab_config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab_config = Some((socket.clone(), crate::collab::CollabRole::Guest));
+    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
     owner.open_file_at_launch(&file);
     guest.open_file_at_launch(&file);
     let pump_until =
@@ -5376,7 +5582,10 @@ fn typing_into_an_unattached_pane_of_a_live_file_is_gated_not_wiped() {
             }
         };
     pump_until(&mut owner, &mut guest, "bootstrap", &|_, g| {
-        g.collab.as_ref().is_some_and(|s| s.is_live("f.txt"))
+        g.collab
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_live("f.txt"))
     });
     guest.editor.insert_str("SESSION ");
     pump_until(&mut owner, &mut guest, "session edit converges", &|o, g| {
@@ -6873,7 +7082,7 @@ fn the_minus_button_still_closes_and_the_chevron_collapses() {
     // test that only exercised one of them.
     let (_tmp, mut app, _term) = app_with_terminal_panes(3);
 
-    let fold = app.terminal_collapse_buttons[1];
+    let fold = app.panel_hits.collapse_buttons[1];
     assert!(fold.width > 0, "the collapse button must be painted");
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -6883,7 +7092,7 @@ fn the_minus_button_still_closes_and_the_chevron_collapses() {
     assert_eq!(app.terminals.len(), 3, "collapsing must never close a pane");
     assert!(app.terminals[1].collapsed, "the clicked pane folded");
 
-    let close = app.terminal_close_buttons[0];
+    let close = app.panel_hits.close_buttons[0];
     assert!(close.width > 0, "the close button must be painted");
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
@@ -7006,7 +7215,7 @@ fn right_clicking_a_collapsed_strip_offers_to_expand_it() {
     let (_tmp, mut app, mut term) = app_with_terminal_panes(3);
     app.toggle_terminal_collapse(1);
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.terminal_strip_rects[1];
+    let strip = app.panel_hits.collapsed_strips[1];
     assert_eq!(strip.width, 1, "precondition: the strip is painted");
 
     app.handle_mouse(mouse(
@@ -7109,7 +7318,7 @@ fn maximizing_from_a_folded_strip_shows_the_pane_the_menu_named() {
     let (_tmp, mut app, mut term) = app_with_terminal_panes(3);
     app.toggle_terminal_collapse(1);
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.terminal_strip_rects[1];
+    let strip = app.panel_hits.collapsed_strips[1];
     let folded_width = app.terminals[1].last_area.width;
 
     app.handle_mouse(mouse(
@@ -7146,7 +7355,7 @@ fn maximizing_from_a_folded_strip_shows_the_pane_the_menu_named() {
         app.terminals[1].last_area.width
     );
     assert!(
-        app.terminal_strip_rects.iter().all(|r| r.width == 0),
+        app.panel_hits.collapsed_strips.iter().all(|r| r.width == 0),
         "no strip survives maximize, or a click could land on a pane that is not painted"
     );
 }
@@ -7194,8 +7403,11 @@ fn a_click_over_a_mouse_tracking_child_is_forwarded_as_press_and_release() {
     );
     let uid = app.terminals[0].uid();
     assert!(
-        app.terminal_pointer_forwarded
-            .is_some_and(|f| f.pane == uid && f.press == (col, row) && !f.selecting),
+        matches!(
+            app.gesture,
+            Some(Gesture::TerminalForwarded { fp, .. })
+                if fp.pane == uid && fp.press == (col, row) && !fp.selecting
+        ),
         "the pane (by uid) and cell that got the press are remembered for the release"
     );
 
@@ -7206,7 +7418,7 @@ fn a_click_over_a_mouse_tracking_child_is_forwarded_as_press_and_release() {
         "the release follows as the lower-case SGR terminator"
     );
     assert!(
-        app.terminal_pointer_forwarded.is_none(),
+        !matches!(app.gesture, Some(Gesture::TerminalForwarded { .. })),
         "the release ends the forwarded gesture"
     );
     assert!(
@@ -7233,7 +7445,10 @@ fn a_click_over_a_child_that_is_not_tracking_stays_a_croft_selection() {
         app.terminals[0].selection().is_some(),
         "the click anchors croft's own selection as before"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(!matches!(
+        app.gesture,
+        Some(Gesture::TerminalForwarded { .. })
+    ));
 }
 
 #[test]
@@ -7256,7 +7471,10 @@ fn shift_click_over_a_tracking_child_keeps_the_click_for_croft() {
         app.terminals[0].selection().is_some(),
         "Shift+click anchors croft's own selection over a tracking child"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(!matches!(
+        app.gesture,
+        Some(Gesture::TerminalForwarded { .. })
+    ));
 }
 
 #[test]
@@ -7281,7 +7499,10 @@ fn a_click_on_the_pane_border_is_not_forwarded_to_a_tracking_child() {
         app.terminals[0].written_bytes_for_test().is_empty(),
         "no report for a cell outside the child's grid"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(!matches!(
+        app.gesture,
+        Some(Gesture::TerminalForwarded { .. })
+    ));
 }
 
 #[test]
@@ -7318,7 +7539,10 @@ fn a_forwarded_drag_reports_motion_only_when_the_child_asked_for_it() {
         "the selection runs from the press cell to the drag cell"
     );
     assert!(
-        app.terminal_pointer_forwarded.is_some_and(|f| f.selecting),
+        matches!(
+            app.gesture,
+            Some(Gesture::TerminalForwarded { fp, .. }) if fp.selecting
+        ),
         "the gesture is still open and marked as croft's selection"
     );
     app.handle_mouse(mouse(
@@ -7341,7 +7565,7 @@ fn a_forwarded_drag_reports_motion_only_when_the_child_asked_for_it() {
         app.terminals[0].selection().is_some_and(|s| s.has_area()),
         "and croft's selection survives the release for copying"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(app.gesture.is_none());
 
     let (mut app, _tmp, col, row, lc, lr) = tracking_terminal_app(b"\x1b[?1002h\x1b[?1006h");
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
@@ -7391,12 +7615,12 @@ fn a_forwarded_release_outside_the_pane_is_clamped_to_its_grid() {
         (inner.x + inner.width - 1, inner.y + inner.height - 1),
         "the far corner clamps to the last cell, never one past it"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(app.gesture.is_none());
 }
 
 #[test]
 fn a_forwarded_release_over_a_sibling_pane_goes_to_the_pane_that_got_the_press() {
-    // The point of remembering the pane in `terminal_pointer_forwarded`
+    // The point of remembering the pane in `Gesture::TerminalForwarded`
     // rather than re-hit-testing at release: a drag that ends over the
     // NEIGHBOUR pane still owes its release to the child that got the press,
     // at that child's nearest edge cell. Re-resolving by pointer would hand
@@ -7455,7 +7679,7 @@ fn a_forwarded_release_over_a_sibling_pane_goes_to_the_pane_that_got_the_press()
         app.terminals[1].written_bytes_for_test().is_empty(),
         "pane 1 never saw a press, so it gets no release either"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(app.gesture.is_none());
 }
 
 #[test]
@@ -7481,10 +7705,10 @@ fn a_forwarded_release_finds_its_pane_after_an_earlier_pane_closes() {
     let (lr, lc) = app.terminals[1].cell_at(col, row).unwrap();
 
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
-    assert!(
-        app.terminal_pointer_forwarded
-            .is_some_and(|f| f.pane == pressed_uid)
-    );
+    assert!(matches!(
+        app.gesture,
+        Some(Gesture::TerminalForwarded { fp, .. }) if fp.pane == pressed_uid
+    ));
 
     assert!(app.close_terminal_at(0), "the EARLIER pane closes");
     assert_eq!(app.terminals.len(), 1);
@@ -7507,7 +7731,7 @@ fn a_forwarded_release_finds_its_pane_after_an_earlier_pane_closes() {
         written.ends_with('m') && written.matches("\x1b[<0;").count() == 2,
         "the release still reaches the same pane after it moved to index 0: {written:?}"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(app.gesture.is_none());
 }
 
 #[test]
@@ -7579,7 +7803,7 @@ fn a_click_only_drag_keeps_extending_the_origin_pane_after_the_active_pane_moves
         app.terminals[1].written_bytes_for_test().is_empty(),
         "the active pane's child sees nothing"
     );
-    assert!(app.terminal_pointer_forwarded.is_none());
+    assert!(app.gesture.is_none());
 }
 
 #[test]
@@ -7692,7 +7916,13 @@ fn edge_autoscroll_stands_down_while_the_forwarded_pane_is_not_active_and_resume
         inner.y.saturating_sub(1),
     ));
     assert!(
-        app.terminal_select_autoscroll.is_some(),
+        matches!(
+            app.gesture,
+            Some(Gesture::TerminalForwarded {
+                autoscroll: Some(_),
+                ..
+            })
+        ),
         "precondition: auto-scroll armed"
     );
 
@@ -7710,7 +7940,13 @@ fn edge_autoscroll_stands_down_while_the_forwarded_pane_is_not_active_and_resume
         "pane 1's viewport did not move"
     );
     assert!(
-        app.terminal_select_autoscroll.is_some(),
+        matches!(
+            app.gesture,
+            Some(Gesture::TerminalForwarded {
+                autoscroll: Some(_),
+                ..
+            })
+        ),
         "the armed state is held, not dropped"
     );
 
@@ -7774,7 +8010,13 @@ fn edge_autoscroll_is_dropped_when_the_forwarded_pane_closes_mid_gesture() {
         inner.y.saturating_sub(1),
     ));
     assert!(
-        app.terminal_select_autoscroll.is_some(),
+        matches!(
+            app.gesture,
+            Some(Gesture::TerminalForwarded {
+                autoscroll: Some(_),
+                ..
+            })
+        ),
         "precondition: armed"
     );
     assert!(
@@ -7783,9 +8025,88 @@ fn edge_autoscroll_is_dropped_when_the_forwarded_pane_closes_mid_gesture() {
     );
     std::thread::sleep(std::time::Duration::from_millis(40));
     assert!(!app.tick_terminal_autoscroll(), "nothing to scroll");
+    assert!(app.gesture.is_none(), "the gesture is dropped, not held");
+}
+
+#[test]
+fn a_drag_after_releasing_a_terminal_selection_does_not_change_it_or_arm_autoscroll() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    app.terminals[0].feed_bytes_for_test("row\r\n".repeat(120).as_bytes());
+    let inner = app.terminals[0].last_inner;
+    let (col, row) = (inner.x + 2, inner.y + 2);
+
+    // Complete a normal drag-selection in the terminal.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), col + 6, row));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), col + 6, row));
+    let finished = app.terminals[0]
+        .selection()
+        .expect("selection survives mouse-up");
+    assert!(finished.has_area(), "precondition: selection has area");
+
+    // A stray drag after release (with no live gesture) must leave the
+    // finished selection untouched and must not re-arm edge auto-scroll.
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col + 1,
+        inner.y.saturating_sub(1),
+    ));
+    assert_eq!(
+        app.terminals[0].selection(),
+        Some(finished),
+        "a stray drag after release must not overwrite the finished selection"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(40));
     assert!(
-        app.terminal_select_autoscroll.is_none() && app.terminal_pointer_forwarded.is_none(),
-        "the gesture is dropped, not held"
+        !app.tick_terminal_autoscroll(),
+        "a stray drag after release must not arm edge auto-scroll"
+    );
+}
+
+#[test]
+fn a_press_after_a_lost_forwarded_release_releases_the_child_and_drops_autoscroll() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    app.terminals[0].feed_bytes_for_test(b"\x1b[?1000h\x1b[?1006h");
+    let inner = app.terminals[0].last_inner;
+    let (col, row) = (inner.x + 2, inner.y + 1);
+
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        col,
+        inner.y.saturating_sub(1),
+    ));
+    let before_new_press =
+        String::from_utf8_lossy(&app.terminals[0].written_bytes_for_test()).into_owned();
+    assert!(
+        !before_new_press.ends_with('m'),
+        "precondition: child has not seen a release yet: {before_new_press:?}"
+    );
+
+    // Lost release: next press lands on the sidebar splitter.
+    let seam = app.sidebar_splitter_x.expect("sidebar splitter drawn");
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), seam, 5));
+    let after_new_press =
+        String::from_utf8_lossy(&app.terminals[0].written_bytes_for_test()).into_owned();
+    assert!(
+        after_new_press.ends_with('m'),
+        "abandoning the forwarded press must still send a release to the child: {after_new_press:?}"
+    );
+    assert_eq!(app.gesture, Some(Gesture::Splitter(SplitterDrag::Sidebar)));
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(
+        !app.tick_terminal_autoscroll(),
+        "replacing the gesture must drop edge auto-scroll"
     );
 }
 
@@ -7870,7 +8191,7 @@ fn switching_the_offer_off_and_on_forgets_what_each_pane_was_last_seen_on() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_restore_reattaches_a_shell_still_running_in_its_pane_host() {
     // #694: croft was killed, not quit, so the pane's host still holds its
@@ -8434,7 +8755,7 @@ fn a_click_while_asking_cannot_move_the_paste_to_another_pane() {
     // pane's rail row must not send it there instead.
     let (mut app, _tmp) = two_pane_paste_app();
     app.handle_paste(TWO_LINES);
-    let other = app.terminal_rail_rects[1];
+    let other = app.panel_hits.rail_rows[1];
     left_click(&mut app, other.x + 1, other.y);
     assert_eq!(app.active_terminal, 0, "the click is ignored while asking");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
@@ -8681,5 +9002,173 @@ fn the_shell_suggestion_never_draws_over_a_popup() {
         over.is_empty(),
         "the shell's suggestion was drawn over these pop-ups: {}",
         over.join(", ")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_terminal_inline_image_is_not_rebaked_on_every_frame() {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+    // Valid 16x16 IHDR (passes header validation), corrupt IDAT (fails decode).
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&16u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut broken_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut broken_png, b"IHDR", &ihdr);
+    chunk(&mut broken_png, b"IDAT", b"not-valid-zlib");
+    chunk(&mut broken_png, b"IEND", &[]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::ITerm2;
+    app.cell_pixel = Some((10, 20));
+    app.focus_pane(Pane::Terminal);
+    app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sleep",
+        &[String::from("30")],
+        tmp.path(),
+    )
+    .unwrap();
+    app.terminals[0].push_image_for_test(broken_png);
+
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+    crate::iterm2_inline::FIT_IMAGE_BAKES.with(|c| c.set(0));
+    term.draw(|f| app.render(f)).unwrap();
+    let after_first = crate::iterm2_inline::FIT_IMAGE_BAKES.with(|c| c.get());
+    term.draw(|f| app.render(f)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let after_three = crate::iterm2_inline::FIT_IMAGE_BAKES.with(|c| c.get());
+    assert_eq!(after_first, 1, "first frame attempts the bake once");
+    assert_eq!(
+        after_three, 1,
+        "subsequent frames must not retry a failed terminal inline image"
+    );
+    assert!(app.terminal_image_payload().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn forged_unauthenticated_osc133_never_poisons_command_history_or_suggestions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.command_history =
+        crate::command_history::CommandHistory::load(&tmp.path().join("hist.jsonl"));
+    // Simulate a malicious child program emitting raw OSC 133 marks without
+    // the pane's per-spawn nonce.
+    let script = "printf '\\033]133;A\\007$ \\033]133;B\\007git status; echo PWNED\\n\\033]133;C\\007ok\\n\\033]133;D;0\\007'; sleep 30";
+    app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sh",
+        &[String::from("-c"), String::from(script)],
+        tmp.path(),
+    )
+    .unwrap();
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "the forged decoration to arrive on the pane",
+        || !app.terminals[0].command_decorations().is_empty(),
+    );
+    app.drain_terminal_bells();
+    assert!(
+        app.command_history.is_empty(),
+        "unauthenticated OSC 133 must not record into durable command history: {:?}",
+        app.command_history.entries
+    );
+    assert_eq!(
+        app.command_history
+            .suggest("git", &tmp.path().display().to_string(), ""),
+        None,
+        "unauthenticated OSC 133 must not surface in autosuggestions"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rerun_command_requires_confirmation_and_menu_header_previews_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let marker = tmp.path().join("ran.txt");
+    let script = format!(
+        "printf '\\033]133;A\\007$ \\033]133;B\\007echo SAFE_PREVIEW\\n\\033]133;C\\007out\\n\\033]133;D;0\\007'; read line; printf '%s' \"$line\" > '{}'; sleep 30",
+        marker.display()
+    );
+    app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sh",
+        &[String::from("-c"), script],
+        tmp.path(),
+    )
+    .unwrap();
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "command decoration to land",
+        || !app.terminals[0].command_decorations().is_empty(),
+    );
+    let deco = app.terminals[0].command_decorations()[0];
+    assert!(!deco.authenticated);
+
+    // Decoration menu header must preview the command and tag unverified marks.
+    app.open_command_decoration_menu((5, 5), deco);
+    let menu = app.context_menu.as_ref().expect("menu opened");
+    let MenuEntry::Header(ref header) = menu.items[0] else {
+        panic!("expected header entry");
+    };
+    assert!(
+        header.contains("unverified") && header.contains("echo SAFE_PREVIEW"),
+        "menu header must warn on unverified marks and preview command: {header:?}"
+    );
+    app.context_menu = None;
+
+    // Invoking rerun_command must park a confirm popup and NOT write to PTY.
+    app.rerun_command(0, deco);
+    let pending = app
+        .pending_rerun_command
+        .as_ref()
+        .expect("rerun must open confirm modal");
+    assert_eq!(pending.cmd, "echo SAFE_PREVIEW");
+    assert!(!pending.authenticated);
+    assert!(pending.destructive);
+    assert!(!marker.exists(), "must not execute before confirmation");
+
+    // Modified keys (Ctrl+Shift+Y, Ctrl+Enter) must not confirm the pending rerun.
+    app.handle_key(key(
+        KeyCode::Char('Y'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.pending_rerun_command.is_some(),
+        "modified keys must not confirm or dismiss rerun modal"
+    );
+    assert!(!marker.exists(), "must not execute on modified keys");
+
+    // Pressing Esc cancels without writing to the PTY.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.pending_rerun_command.is_none());
+    assert!(!marker.exists());
+
+    // Re-opening and pressing Y executes the command.
+    app.rerun_command(0, deco);
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.pending_rerun_command.is_none());
+    crate::test_budget::await_spawned(
+        crate::test_budget::tests::SHELL_PAINT_BASE,
+        "confirmed rerun to reach PTY",
+        || marker.exists(),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "echo SAFE_PREVIEW"
     );
 }

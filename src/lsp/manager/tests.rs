@@ -2392,10 +2392,25 @@ fn drain_completion_blocking(manager: &LspManager, timeout: Duration) -> Option<
 
 /// The `python3` / `python` the stub server runs under, if there is one.
 fn python_for_stub_server() -> Option<std::path::PathBuf> {
-    let py = crate::proc::find::on_path("python3");
-    #[cfg(windows)]
-    let py = py.or_else(|| crate::proc::find::on_path("python"));
-    py
+    static FOUND: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let mut candidates = Vec::new();
+            if let Some(p) = crate::proc::find::on_path("python3") {
+                candidates.push(p);
+            }
+            #[cfg(windows)]
+            if let Some(p) = crate::proc::find::on_path("python") {
+                candidates.push(p);
+            }
+            candidates.into_iter().find(|p| {
+                std::process::Command::new(p)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            })
+        })
+        .clone()
 }
 
 fn any_python_completion_server_on_path() -> bool {
@@ -3344,7 +3359,7 @@ fn color_capability_shapes_and_channel_scaling() {
     assert!(!color_provider_supported(&None));
     assert!(!color_provider_supported(&Some(C::Simple(false))));
     assert!(color_provider_supported(&Some(C::Simple(true))));
-    let ci = lsp_types::ColorInformation {
+    let ci = crate::lsp::client::WireColorInformation {
         range: lsp_types::Range {
             start: lsp_types::Position {
                 line: 3,
@@ -3355,17 +3370,17 @@ fn color_capability_shapes_and_channel_scaling() {
                 character: 14,
             },
         },
-        color: lsp_types::Color {
+        color: crate::lsp::client::WireColor {
             red: 1.0,
             green: 0.5,
             blue: 0.0,
-            alpha: 1.0,
+            alpha: 0.6,
         },
     };
     let item = color_item(&ci);
     assert_eq!((item.line, item.character), (3, 7));
     assert_eq!((item.red, item.green, item.blue), (255, 128, 0));
-    assert_eq!(item.raw.3, 1.0);
+    assert_eq!(item.raw.3, 0.6);
 }
 
 /// The presentation picker defers on the reply, so an unroutable
@@ -4372,6 +4387,8 @@ fn a_killed_language_server_is_restarted() {
     // every request re-probes. Those re-probes spend the restart budget,
     // so the servers stop being launched once it is gone.
     state.restarts.incomplete.remove(&key);
+    let (tx, status_rx) = std_mpsc::channel();
+    state.progress_tx = tx;
     let before = started(0).len();
     for _ in 0..MAX_RESTARTS + 2 {
         state.clients.insert(key.clone(), Vec::new());
@@ -4383,6 +4400,16 @@ fn a_killed_language_server_is_restarted() {
         "re-probes past the budget must not launch servers ({launched})"
     );
     assert!(state.restarts.gave_up.contains(&key));
+    // Giving up reaches the status bar as an error, not only OUTPUT.
+    let told: Vec<ServerUpdate> = status_rx.try_iter().collect();
+    assert_eq!(told.len(), 1, "told once, then left alone: {told:?}");
+    match &told[0].event {
+        ServerEvent::Message { level, text } => {
+            assert_eq!(*level, lsp_types::MessageType::ERROR);
+            assert!(text.contains("leaving them off"), "{text}");
+        }
+        other => panic!("expected a message, got {other:?}"),
+    }
     handle.block_on(state.shutdown_all());
 }
 
@@ -4423,7 +4450,10 @@ fn initialize_params_for_workspace(dir_name: &str) -> (serde_json::Value, PathBu
         Language::PYTHON,
         ServerConfig {
             name: "fake-initialize",
-            command: "python3".into(),
+            command: python_for_stub_server()
+                .expect("python available")
+                .to_string_lossy()
+                .into_owned(),
             args: vec![
                 script.display().to_string(),
                 tmp.path().join("methods.log").display().to_string(),
@@ -4474,8 +4504,8 @@ fn initialize_params_for_workspace(dir_name: &str) -> (serde_json::Value, PathBu
 /// do, with `rootPath` for servers older still.
 #[test]
 fn initialize_names_the_workspace_as_root_uri_and_root_path() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let (params, root) = initialize_params_for_workspace("lp");
@@ -4496,8 +4526,8 @@ fn initialize_names_the_workspace_as_root_uri_and_root_path() {
 /// the plain path, not the URI.
 #[test]
 fn root_uri_matches_the_workspace_folder_for_a_path_with_spaces() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let (params, root) = initialize_params_for_workspace("my lua project");
@@ -4544,7 +4574,10 @@ fn saves_seen_by_each(capabilities: &[&str]) -> Vec<String> {
             ServerConfig {
                 // Named apart, so no server stands in for another.
                 name: Box::leak(format!("fake-recorder-{i}").into_boxed_str()),
-                command: "python3".into(),
+                command: python_for_stub_server()
+                    .expect("python available")
+                    .to_string_lossy()
+                    .into_owned(),
                 args: vec![script.display().to_string(), log.display().to_string()],
                 language: Language::PYTHON,
                 initialization_options: None,
@@ -4614,8 +4647,8 @@ fn saves_seen_by_each(capabilities: &[&str]) -> Vec<String> {
 /// notification without the text.
 #[test]
 fn save_doc_sends_did_save_notification_to_the_server() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let methods =
@@ -4634,8 +4667,8 @@ fn save_doc_sends_did_save_notification_to_the_server() {
 /// every Ctrl+S it is sent anyway.
 #[test]
 fn save_doc_skips_a_server_that_did_not_ask_for_saves() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let methods = saves_seen_by(
@@ -4652,8 +4685,8 @@ fn save_doc_skips_a_server_that_did_not_ask_for_saves() {
 /// notification, and croft used to send `text: None` to everyone.
 #[test]
 fn save_doc_sends_the_text_to_a_server_that_asked_for_it() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let methods = saves_seen_by(
@@ -4673,8 +4706,8 @@ fn save_doc_sends_the_text_to_a_server_that_asked_for_it() {
 /// that asked for nothing gets nothing.
 #[test]
 fn save_doc_answers_each_server_on_a_document_by_its_own_capability() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let logs = saves_seen_by_each(&[
@@ -4698,8 +4731,8 @@ fn save_doc_answers_each_server_on_a_document_by_its_own_capability() {
 /// the ones before it get a copy.
 #[test]
 fn every_server_that_asks_for_the_text_gets_it() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let logs = saves_seen_by_each(&[
@@ -4724,8 +4757,8 @@ fn every_server_that_asks_for_the_text_gets_it() {
 /// Neovim and Helix tell it.
 #[test]
 fn save_doc_still_sends_a_bare_save_to_a_server_with_the_old_sync_kind() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let methods = saves_seen_by(r#"{"textDocumentSync": 2}"#);
@@ -4738,8 +4771,8 @@ fn save_doc_still_sends_a_bare_save_to_a_server_with_the_old_sync_kind() {
 /// #854 guard: `includeText: false` asks for a bare save, never the text.
 #[test]
 fn save_doc_sends_no_text_when_include_text_is_false() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let methods = saves_seen_by(
@@ -4955,7 +4988,10 @@ fn strict_inlay_hints(text: &str, end: Position) -> Vec<InlayHintItem> {
         Language::PYTHON,
         ServerConfig {
             name: "fake-strict",
-            command: "python3".into(),
+            command: python_for_stub_server()
+                .expect("python available")
+                .to_string_lossy()
+                .into_owned(),
             args: vec![script.display().to_string()],
             language: Language::PYTHON,
             initialization_options: None,
@@ -4993,8 +5029,8 @@ fn strict_inlay_hints(text: &str, end: Position) -> Vec<InlayHintItem> {
 
 #[test]
 fn a_strict_server_answers_inlay_hints_for_the_whole_document() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let text = "def main():\n    v = 40 + 2\n    print(v)\n";
@@ -5012,8 +5048,8 @@ fn a_strict_server_answers_inlay_hints_for_the_whole_document() {
 
 #[test]
 fn a_strict_server_answers_inlay_hints_without_a_final_newline() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let text = "def main():\n    v = 40 + 2\n    print(v)";
@@ -5024,8 +5060,8 @@ fn a_strict_server_answers_inlay_hints_without_a_final_newline() {
 /// catch a range one line past the end (what croft used to send).
 #[test]
 fn a_strict_server_rejects_a_range_one_line_past_the_end() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let text = "def main():\n    v = 40 + 2\n    print(v)\n";
@@ -5060,8 +5096,8 @@ fn rows_end_stops_at_the_document_end() {
 /// channel.
 #[test]
 fn request_inlay_hints_round_trips_through_a_hinting_server() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -5076,7 +5112,10 @@ fn request_inlay_hints_round_trips_through_a_hinting_server() {
         Language::PYTHON,
         ServerConfig {
             name: "fake-inlay",
-            command: "python3".into(),
+            command: python_for_stub_server()
+                .expect("python available")
+                .to_string_lossy()
+                .into_owned(),
             args: vec![script.display().to_string()],
             language: Language::PYTHON,
             initialization_options: None,
@@ -5243,8 +5282,8 @@ while True:
 /// its own project root, which another root's probe does not touch.
 #[test]
 fn an_incomplete_completion_list_is_reported_and_re_asked_with_kind_3() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -5258,7 +5297,10 @@ fn an_incomplete_completion_list_is_reported_and_re_asked_with_kind_3() {
         Language::PYTHON,
         ServerConfig {
             name: "fake-incomplete",
-            command: "python3".into(),
+            command: python_for_stub_server()
+                .expect("python available")
+                .to_string_lossy()
+                .into_owned(),
             args: vec![script.display().to_string()],
             language: Language::PYTHON,
             initialization_options: None,
@@ -5398,8 +5440,8 @@ while True:
 /// request-id-tagged reply on the drain channel.
 #[test]
 fn request_document_highlights_round_trips_through_a_highlighting_server() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -5414,7 +5456,10 @@ fn request_document_highlights_round_trips_through_a_highlighting_server() {
         Language::PYTHON,
         ServerConfig {
             name: "fake-highlight",
-            command: "python3".into(),
+            command: python_for_stub_server()
+                .expect("python available")
+                .to_string_lossy()
+                .into_owned(),
             args: vec![script.display().to_string()],
             language: Language::PYTHON,
             initialization_options: None,
@@ -5638,8 +5683,8 @@ while True:
 /// prepare + incomingCalls two-step, and the request-id-tagged reply.
 #[test]
 fn request_call_hierarchy_round_trips_through_a_supporting_server() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -5654,7 +5699,10 @@ fn request_call_hierarchy_round_trips_through_a_supporting_server() {
         Language::PYTHON,
         ServerConfig {
             name: "fake-calls",
-            command: "python3".into(),
+            command: python_for_stub_server()
+                .expect("python available")
+                .to_string_lossy()
+                .into_owned(),
             args: vec![script.display().to_string()],
             language: Language::PYTHON,
             initialization_options: None,
@@ -5761,8 +5809,8 @@ while True:
 /// from the raw initialize result, prepare + supertypes, and the reply.
 #[test]
 fn request_type_hierarchy_round_trips_through_a_supporting_server() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
+    if python_for_stub_server().is_none() {
+        eprintln!("SKIPPED: no python3 on PATH");
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -5777,7 +5825,10 @@ fn request_type_hierarchy_round_trips_through_a_supporting_server() {
         Language::PYTHON,
         ServerConfig {
             name: "fake-types",
-            command: "python3".into(),
+            command: python_for_stub_server()
+                .expect("python available")
+                .to_string_lossy()
+                .into_owned(),
             args: vec![script.display().to_string()],
             language: Language::PYTHON,
             initialization_options: None,
@@ -6122,4 +6173,48 @@ fn a_provider_sent_as_false_is_unsupported() {
     for (name, on) in support_flags(&support) {
         assert!(!on, "{name} must be off");
     }
+}
+
+/// #694: a server whose process exits while the editor is idle drops out of
+/// `running_servers()` immediately, without waiting for another LSP command.
+#[test]
+fn running_servers_omits_server_once_its_exit_flag_flips() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = LspManager::new(dir.path().to_path_buf()).unwrap();
+    let alive_flag = Arc::new(AtomicBool::new(false));
+    let crashing_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut support = manager.capability_support.lock().unwrap();
+        support.running_servers.insert(
+            (Language::RUST, dir.path().to_path_buf()),
+            vec![
+                RunningServerEntry {
+                    name: "rust-analyzer".to_string(),
+                    pid: Some(1001),
+                    exited: alive_flag.clone(),
+                },
+                RunningServerEntry {
+                    name: "ty".to_string(),
+                    pid: Some(1002),
+                    exited: crashing_flag.clone(),
+                },
+            ],
+        );
+    }
+
+    assert_eq!(
+        manager.running_servers(),
+        vec![
+            ("rust-analyzer".to_string(), Some(1001)),
+            ("ty".to_string(), Some(1002)),
+        ]
+    );
+
+    // Simulate the main-loop task observing EOF on `ty` while idle.
+    crashing_flag.store(true, Ordering::Release);
+
+    assert_eq!(
+        manager.running_servers(),
+        vec![("rust-analyzer".to_string(), Some(1001))]
+    );
 }

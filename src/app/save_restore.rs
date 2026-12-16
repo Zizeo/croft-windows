@@ -860,11 +860,18 @@ impl App {
             Pane::Editor => 1,
             Pane::Terminal => 2,
         };
-        let sig = (pane, self.editor.active_index(), self.editor.path.clone());
-        match self.last_focus_signature.replace(sig.clone()) {
+        let tab = self.editor.active_index();
+        // Compared in place: focus that stayed put copies nothing.
+        let moved = match &self.last_focus_signature {
             None => false,
-            Some(prev) => prev != sig,
+            Some((was_pane, was_tab, was_path)) => {
+                (*was_pane, *was_tab) != (pane, tab) || *was_path != self.editor.path
+            }
+        };
+        if moved || self.last_focus_signature.is_none() {
+            self.last_focus_signature = Some((pane, tab, self.editor.path.clone()));
         }
+        moved
     }
 
     /// The shared auto-save sweep. `require_delay` selects the mode:
@@ -1061,8 +1068,9 @@ impl App {
         // saved in a background tab or an inactive split.
         for (path, ..) in &saved_paths {
             self.reload_config_for_path(path);
+            self.invalidate_blame_for(path);
         }
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved_paths.iter().zip(saved_texts) {
                 lsp.save_doc(path.clone(), text);
             }
@@ -1164,6 +1172,7 @@ impl App {
                         let seats = self.editor.provenance_to_record();
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
+                        self.invalidate_blame_for(&path);
                     }
                 }
                 Ok(SaveOutcome::DiskConflict) => {
@@ -1207,6 +1216,7 @@ impl App {
                         let seats = self.editor.provenance_to_record();
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
+                        self.invalidate_blame_for(&path);
                     }
                     // Formula cells held back (#178): the NEXT Cmd+S is
                     // the explicit consent, same double-press contract
@@ -1305,6 +1315,7 @@ impl App {
                         let seats = self.editor.provenance_to_record();
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
+                        self.invalidate_blame_for(&path);
                     }
                     self.lsp_notify_saved();
                     self.reload_config_if_needed();
@@ -1366,7 +1377,7 @@ impl App {
     /// PROBLEMS entries) only on `textDocument/didSave`; without this the
     /// panel never refreshes after a save (issue #37).
     pub(super) fn lsp_notify_saved(&mut self) {
-        if let (Some(lsp), Some(path)) = (self.lsp.as_ref(), self.editor.path.clone()) {
+        if let (Some(lsp), Some(path)) = (self.lsp.manager.as_ref(), self.editor.path.clone()) {
             lsp.save_doc(path, self.editor.document_text());
         }
     }
@@ -1395,10 +1406,11 @@ impl App {
                 let text = editor.document_text();
                 self.status = editor.status.clone();
                 self.record_history_snapshot_of(path, seats, described);
-                if let Some(lsp) = self.lsp.as_ref() {
+                if let Some(lsp) = self.lsp.manager.as_ref() {
                     lsp.save_doc(path.to_path_buf(), text);
                 }
                 self.reload_config_for_path(path);
+                self.invalidate_blame_for(path);
             }
             Ok(SaveOutcome::DiskConflict) => {
                 self.status = format!(
@@ -1438,6 +1450,7 @@ impl App {
                     let seats = self.editor.provenance_to_record();
                     let described = self.editor.bytes_for_disk();
                     self.record_history_snapshot_of(&path, seats, described);
+                    self.invalidate_blame_for(&path);
                 }
                 self.lsp_notify_saved();
                 self.reload_config_if_needed();
@@ -1487,6 +1500,7 @@ impl App {
                 .and_then(|p| collab_file_key(&self.tree.root, p))
                 .is_some_and(|file| {
                     self.collab
+                        .session
                         .as_ref()
                         .is_some_and(|s| !s.is_local_only(&file) && !s.owner_gone())
                 })
@@ -1657,7 +1671,7 @@ impl App {
         for (path, seats, described, text) in saved {
             self.reload_config_for_path(&path);
             self.approve_saved_edit(&path);
-            if let Some(lsp) = self.lsp.as_ref() {
+            if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.save_doc(path.clone(), text);
             }
             self.record_history_snapshot_of(&path, seats, described);
@@ -1711,7 +1725,7 @@ impl App {
     /// about unsaved edits as a quit does. A local croft has nothing to
     /// leave, and says so rather than doing nothing.
     pub(super) fn drop_to_local_if_remote(&mut self) {
-        if self.is_remote {
+        if self.session.is_remote {
             self.guard_unsaved(UnsavedExit::DropToLocal);
         } else {
             self.status = String::from("Drop to Local: this croft is not a remote session");
@@ -1846,6 +1860,11 @@ impl App {
             if self.hot_exit_written.is_some() && self.unsaved_stamp() != self.hot_exit_written {
                 self.write_hot_exit();
             }
+            // Closing a `croft edit --wait` tab (such as a `git rebase -i`
+            // plan) returns focus to the waiting terminal pane so subsequent
+            // input lands in git/editor there instead of an untitled buffer
+            // (#1039).
+            self.return_focus_for_closed_edit_waits();
         }
     }
 
@@ -1934,25 +1953,30 @@ impl App {
     /// Keep the hot-exit backup (#862) in step with the unsaved buffers.
     /// Runs every tick, but writes only once they changed since the last
     /// backup and [`Self::HOT_EXIT_DELAY`] has passed since the newest edit,
-    /// and removes the backup once nothing is unsaved.
-    pub fn tick_hot_exit(&mut self, now: std::time::Instant) {
+    /// and removes the backup once nothing is unsaved. Returns `true` when the
+    /// status bar was updated (e.g. a backup write or cleanup failed).
+    pub fn tick_hot_exit(&mut self, now: std::time::Instant) -> bool {
         if self.hot_exit_dir.is_none() {
-            return;
+            return false;
         }
         let stamp = self.unsaved_stamp();
         if stamp == self.hot_exit_written && self.hot_exit_consumed.is_empty() {
-            return;
+            return false;
         }
         if self.hot_exit_retry_at.is_some_and(|at| now < at) {
-            return;
+            return false;
         }
         let settling = stamp.is_some()
             && self
                 .newest_unsaved_edit()
                 .is_some_and(|t| now.saturating_duration_since(t) < Self::HOT_EXIT_DELAY);
         if !settling {
-            self.write_hot_exit();
+            let had_retry = self.hot_exit_retry_at.is_some();
+            let prev_unremoved = self.hot_exit_unremoved.len();
+            let ok = self.write_hot_exit();
+            return (!ok && !had_retry) || self.hot_exit_unremoved.len() > prev_unremoved;
         }
+        false
     }
 
     /// When the most recently edited unsaved buffer last changed.
@@ -2352,7 +2376,7 @@ impl App {
         // leaving it: its edits are already live with the owner, who saves.
         let guest = self.is_collab_guest();
         let root = self.tree.root.clone();
-        let collab = &self.collab;
+        let collab = &self.collab.session;
         let owner_saves = |p: &Path| {
             guest
                 && collab_file_key(&root, p)
@@ -2477,7 +2501,7 @@ impl App {
         for (path, ..) in &saved {
             self.reload_config_for_path(path);
         }
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved.iter().zip(saved_texts) {
                 lsp.save_doc(path.clone(), text);
             }
@@ -2536,18 +2560,27 @@ impl App {
             self.status = String::from("Save As works on text tabs; this one is a preview");
             return;
         }
+        let target_dir = self.tree.root.clone();
+        // Relative to `target_dir`, not `status_path`: in a multi-root
+        // workspace `status_path` prepends the root folder name (`api/main.rs`),
+        // which Save As would then join onto `/work/api` as `api/api/main.rs`
+        // (#1075 review).
         let buffer = self
             .editor
             .path
             .as_deref()
-            .map(|p| self.status_path(p))
+            .map(|p| {
+                p.strip_prefix(&target_dir)
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+            })
             .unwrap_or_default();
         self.prompt = Some(Prompt {
             label: String::from("Save As"),
             buffer,
             caret: usize::MAX,
             kind: PromptKind::SaveAs,
-            target_dir: self.tree.root.clone(),
+            target_dir,
             error: None,
         });
     }

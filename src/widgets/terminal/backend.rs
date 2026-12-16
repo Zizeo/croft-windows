@@ -283,6 +283,7 @@ impl PaneLink {
             reader,
             poll_fd,
             shell_pid,
+            osc_token: None,
             backend: PaneBackend::Local {
                 master: Some(pair.master),
                 child,
@@ -323,6 +324,7 @@ impl PaneLink {
             writer,
             rx,
             shell_pid,
+            osc_token: None,
             backend: PaneBackend::Local {
                 master: Some(pair.master),
                 child,
@@ -347,6 +349,7 @@ impl PaneLink {
         let mut frames = FrameReader::new();
         let mut pending: Vec<u8> = Vec::new();
         let mut pid = None;
+        let mut osc_token = None;
         // A shell that exits while it attaches can have its exit arrive in
         // the same read as the greeting (#912): kept, not dropped with the
         // frames the greeting has no use for.
@@ -372,14 +375,30 @@ impl PaneLink {
             anyhow::ensure!(n > 0, "the pane host at {} closed", socket.display());
             for frame in frames.push(&buf[..n]) {
                 match frame {
-                    Frame::Control(Control::PaneInfo { pid: p }) => pid = Some(p),
+                    Frame::Control(Control::PaneInfo {
+                        pid: p,
+                        osc_token: tok,
+                    }) => {
+                        pid = Some(p);
+                        osc_token = tok;
+                    }
                     Frame::Bytes(b) => pending.extend_from_slice(&b),
                     Frame::Control(Control::Exit { code }) => greeting_exit = Some(code),
                     _ => {}
                 }
             }
         }
-        rd.set_read_timeout(None)?;
+        // On macOS, clearing SO_RCVTIMEO on a Unix socket whose peer already
+        // closed returns EINVAL (os error 22). Skip it once an Exit arrived in
+        // the greeting (the demux thread never reads again), and tolerate
+        // InvalidInput if the peer closed in the narrow window right before
+        // this call so the demux thread still flushes `pending` and hits EOF.
+        if greeting_exit.is_none()
+            && let Err(e) = rd.set_read_timeout(None)
+            && e.kind() != std::io::ErrorKind::InvalidInput
+        {
+            return Err(e.into());
+        }
         let (pipe_r, mut pipe_w) = std::io::pipe().context("pane host pipe")?;
         let exited = greeting_exit.is_some();
         let exit = Arc::new(std::sync::Mutex::new(greeting_exit));
@@ -416,6 +435,7 @@ impl PaneLink {
             poll_fd: pipe_r.as_raw_fd(),
             reader: Box::new(pipe_r),
             shell_pid: pid.map(|p| p as i32),
+            osc_token,
             backend: PaneBackend::Hosted {
                 conn,
                 socket: socket.to_path_buf(),

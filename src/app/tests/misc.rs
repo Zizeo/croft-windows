@@ -199,6 +199,14 @@ fn workspace_relative_shortens_paths_inside_the_workspace() {
     ] {
         assert_eq!(workspace_relative(kept, root), kept);
     }
+    // Steady-state status messages without the root path borrow without
+    // allocating on the heap (#2062).
+    let (borrowed, made) = crate::alloc_count::allocations_in(|| workspace_relative("Ready", root));
+    assert_eq!(borrowed, "Ready");
+    assert_eq!(
+        made, 0,
+        "workspace_relative should not allocate when root is absent, made {made}"
+    );
 }
 
 #[test]
@@ -349,12 +357,12 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
     let lock_dir = tmp.path().join("no-such-dir");
     let lock_path = lock_dir.join("host.lock");
     let mut b = App::new(tmp.path().to_path_buf()).unwrap();
-    b.pair_record_path = tmp.path().join("b.pair.json");
-    b.pair_socket = socket.clone();
-    b.pair_host_lock_path = lock_path.clone();
-    b.pair_spawn_override = Some(Box::new(local_test_spawn));
+    b.pair.record_path = tmp.path().join("b.pair.json");
+    b.pair.socket = socket.clone();
+    b.pair.host_lock_path = lock_path.clone();
+    b.pair.spawn_override = Some(Box::new(local_test_spawn));
     crate::session::write_pair_record(
-        &b.pair_record_path,
+        &b.pair.record_path,
         &crate::session::PairRecord {
             model: None,
             name: "nav".into(),
@@ -365,9 +373,9 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
         },
     )
     .unwrap();
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     b.maybe_seat_navigator();
-    assert!(b.pair_host.is_none(), "cannot host without the lock");
+    assert!(b.pair.host.is_none(), "cannot host without the lock");
     assert!(
         b.status.contains("cannot open host lock") && b.status.contains("no-such-dir"),
         "an unopenable lock names the path and the error, got: {}",
@@ -381,7 +389,7 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
 
     // Same reason next tick: quiet.
     b.status = String::from("Saved src/foo.rs");
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     assert!(
         !b.maybe_seat_navigator(),
         "an unchanged refusal stays quiet"
@@ -392,7 +400,7 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
     // reason changed, so it is announced.
     std::fs::create_dir_all(&lock_dir).unwrap();
     let holder = crate::session::try_acquire_pair_host_lock(&lock_path).expect("holder acquires");
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     assert!(
         b.maybe_seat_navigator(),
         "a changed reason dirties the frame"
@@ -407,7 +415,7 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
     // directory vanishes, so the refusal is an open failure again - and
     // that change of reason is announced too.
     std::fs::remove_dir_all(&lock_dir).unwrap();
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     assert!(b.maybe_seat_navigator(), "Busy -> Io is a changed reason");
     assert!(
         b.status.contains("cannot open host lock"),
@@ -418,14 +426,14 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
 
     // The holder exits: this window takes over.
     drop(holder);
-    b.last_pair_check = None;
+    b.pair.last_check = None;
     b.maybe_seat_navigator();
     assert!(
-        b.pair_host.is_some(),
+        b.pair.host.is_some(),
         "B hosts once the lock frees: {}",
         b.status
     );
-    assert!(b.pair_host_lock.is_some());
+    assert!(b.pair.host_lock.is_some());
 }
 
 /// A zero-sized frame (a host window mid-collapse) has no cells at all:
@@ -694,6 +702,135 @@ fn a_terminated_request_over_the_cap_is_refused_like_an_unterminated_one() {
     }
 }
 
+/// #1039: closing a tab opened by `croft edit --wait` (such as a `git rebase -i`
+/// plan) returns focus to the terminal pane that launched it, instead of leaving
+/// focus in the empty editor area where typing creates an untitled buffer.
+#[cfg(unix)]
+#[test]
+fn closing_edit_wait_tab_returns_focus_to_waiting_terminal_pane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plan = tmp.path().join("git-rebase-todo");
+    std::fs::write(&plan, "pick 1234567 first\n").unwrap();
+    let other = tmp.path().join("plain.txt");
+    std::fs::write(&other, "hello\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let pane_uid = app.terminals[0].uid();
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+
+    // Non-wait open leaves focus in the editor on close.
+    app.editor.open_pinned(&other).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(app.focus == Pane::Editor);
+
+    // Opening via `croft edit --wait` records the waiting pane; closing it
+    // switches the bottom panel back to Terminal (even if Problems was active)
+    // and focuses that terminal pane.
+    let reply = app.apply_view_request(&plan);
+    assert_eq!(reply, crate::view_ipc::ViewReply::Ok);
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    app.set_bottom_panel_tab(BottomPanelTab::Problems);
+    app.focus_pane(Pane::Editor);
+
+    app.close_tab_now(app.editor.active_index());
+    assert!(app.show_terminal, "waiting terminal should be visible");
+    assert_eq!(
+        app.bottom_panel_tab,
+        BottomPanelTab::Terminal,
+        "closing edit --wait tab must switch the bottom panel back to Terminal"
+    );
+    assert!(
+        app.focus == Pane::Terminal,
+        "closing edit --wait tab must return focus to the waiting terminal pane"
+    );
+    assert_eq!(app.terminals[app.active_terminal].uid(), pane_uid);
+
+    // Bulk closes (Close All Editors) must also return focus to the waiting
+    // terminal and consume the tracking entry so a later ordinary edit does
+    // not jump back to the terminal.
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    assert!(app.focus == Pane::Editor);
+    app.close_all_tabs();
+    assert!(app.show_terminal);
+    assert!(
+        app.focus == Pane::Terminal,
+        "Close All Editors must return focus to the waiting terminal pane"
+    );
+    assert!(
+        app.edit_wait_return_pane.is_empty(),
+        "Close All Editors must consume the edit --wait tracking entry"
+    );
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+    app.editor.open_pinned(&plan).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(
+        app.focus == Pane::Editor,
+        "ordinary reopen+close after bulk close must not focus the terminal"
+    );
+
+    // Bulk-closing two edit --wait files where one waiting pane was already
+    // closed must still focus the surviving waiting pane instead of letting
+    // the closed pane shadow it.
+    let second = tmp.path().join("second-wait.txt");
+    std::fs::write(&second, "two\n").unwrap();
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(u64::MAX)); // closed pane uid
+    assert_eq!(
+        app.apply_view_request(&second),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&second, Some(pane_uid)); // live pane uid
+    app.focus_pane(Pane::Editor);
+    app.close_all_tabs();
+    assert!(
+        app.focus == Pane::Terminal && app.terminals[app.active_terminal].uid() == pane_uid,
+        "surviving waiting pane must still receive focus when another waiting pane is gone"
+    );
+    assert!(app.edit_wait_return_pane.is_empty());
+
+    // Moving an edit --wait tab via Save As stops matching the original path;
+    // when the waiter's probe receives PROBE_CLOSED, the tracking entry is
+    // consumed immediately so closing an unrelated tab later cannot jump focus.
+    let renamed = tmp.path().join("renamed.txt");
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    app.save_as(&renamed).unwrap();
+    let probe = app.handle_probe_view_request(&plan, Some(pane_uid));
+    assert_eq!(
+        probe,
+        crate::view_ipc::ViewReply::Err {
+            message: String::from(crate::view_ipc::PROBE_CLOSED),
+        }
+    );
+    assert!(
+        app.edit_wait_return_pane.is_empty(),
+        "PROBE_CLOSED must consume the completed tracking entry"
+    );
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+    app.editor.open_pinned(&other).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(
+        app.focus == Pane::Editor,
+        "closing an unrelated tab after Save As + PROBE_CLOSED must not jump to terminal"
+    );
+}
+
 /// The stopped member's position once members that ended in the same poll
 /// are removed: shifted past removals below it, untouched by those above,
 /// and gone if it ended itself.
@@ -778,7 +915,8 @@ fn show_memory_usage_opens_a_per_subsystem_report() {
             diag(2, 3, DiagnosticSeverity::Error),
         ],
     );
-    app.lsp_diagnostics
+    app.lsp
+        .diagnostics
         .insert(tmp.path().join("a.py"), by_server);
     app.run_command(Command::DeveloperShowMemoryUsage);
     assert_eq!(app.editor.path.as_deref(), Some(Path::new("Memory Usage")));
@@ -847,6 +985,46 @@ fn show_memory_usage_renders_in_the_active_theme() {
         title.style.fg,
         Some(light.accent()),
         "the title is in the theme's accent"
+    );
+}
+
+/// #694: a running language server (with PID and live RSS on Linux/macOS) is
+/// reported by Developer: Show Memory Usage even when it holds no diagnostics.
+#[test]
+fn show_memory_usage_lists_running_language_servers_even_without_diagnostics() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let pid = std::process::id();
+    app.lsp
+        .manager
+        .as_ref()
+        .expect("LSP manager available")
+        .set_running_servers_for_test(vec![(String::from("rust-analyzer"), Some(pid))]);
+    app.run_command(Command::DeveloperShowMemoryUsage);
+    let text = app.editor.lines.join("\n");
+    assert!(
+        text.contains("## Running language servers (1)"),
+        "running server section must count live servers:\n{text}"
+    );
+    assert!(
+        text.contains(&format!("`rust-analyzer` (pid {pid})")),
+        "running server must list name and PID:\n{text}"
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert!(
+            !text.contains("Process RSS: unavailable"),
+            "Process RSS must be reported on Linux and macOS:\n{text}"
+        );
+        assert!(
+            text.contains("RSS\n"),
+            "live server RSS must be reported on Linux and macOS:\n{text}"
+        );
+    }
+    assert!(
+        text.contains("## Language server diagnostics (0 servers)\n\nNone held."),
+        "zero diagnostics stays distinct from zero running servers:\n{text}"
     );
 }
 

@@ -26,6 +26,19 @@ pub(super) fn status_cells(s: &str) -> u16 {
     unicode_width::UnicodeWidthStr::width(s) as u16
 }
 
+/// `area` cut off at column `x`: whole if it ends by then, narrowed if it
+/// crosses it, empty if it starts there or later.
+pub(super) fn ends_before(area: Rect, x: u16) -> Rect {
+    if area.x >= x {
+        Rect::default()
+    } else {
+        Rect {
+            width: area.width.min(x - area.x),
+            ..area
+        }
+    }
+}
+
 /// Cells left blank after the status bar's last right-hand segment: none,
 /// since the language pill's rounded end already reads as an edge.
 pub(super) const STATUS_RIGHT_MARGIN: u16 = 0;
@@ -136,16 +149,120 @@ pub(super) fn git_status_spans<'a>(
 /// The longest workspace name the status bar's cap shows before it elides.
 pub(super) const WORKSPACE_CAP_MAX: usize = 24;
 
+/// Fixed-capacity stack string that spills to the heap only if formatted text
+/// exceeds `N` bytes, keeping steady-state status-bar formatting allocation-free
+/// (#2062).
+pub(super) struct StackFmt<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+    overflow: Option<String>,
+}
+
+impl<const N: usize> StackFmt<N> {
+    pub(super) fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        if let Some(ref s) = self.overflow {
+            s.as_str()
+        } else {
+            // SAFETY: only valid UTF-8 `&str` slices are written via `fmt::Write`.
+            unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) }
+        }
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackFmt<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if let Some(ref mut ov) = self.overflow {
+            ov.push_str(s);
+            return Ok(());
+        }
+        if self.len + s.len() <= N {
+            self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+            self.len += s.len();
+        } else {
+            let mut ov = String::with_capacity(self.len + s.len());
+            // SAFETY: self.buf[..self.len] holds valid UTF-8 written so far.
+            ov.push_str(unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) });
+            ov.push_str(s);
+            self.overflow = Some(ov);
+        }
+        Ok(())
+    }
+}
+
+/// Paints styled slices across one status-bar row while tracking logical cell
+/// column offsets, without building a `Vec<Span>` or `Paragraph` (#2062).
+struct StatusPainter<'a> {
+    buf: &'a mut ratatui::buffer::Buffer,
+    area: Rect,
+    col: u16,
+}
+
+impl<'a> StatusPainter<'a> {
+    fn new(buf: &'a mut ratatui::buffer::Buffer, area: Rect) -> Self {
+        let area = area.intersection(buf.area);
+        Self { buf, area, col: 0 }
+    }
+
+    fn paint_str(&mut self, text: &str, style: Style) {
+        if self.area.height > 0 && self.col < self.area.width && !text.is_empty() {
+            self.buf.set_stringn(
+                self.area.x + self.col,
+                self.area.y,
+                text,
+                usize::from(self.area.width - self.col),
+                style,
+            );
+        }
+        self.col = self.col.saturating_add(status_cells(text));
+    }
+
+    fn paint_span(&mut self, span: &Span<'_>) {
+        self.paint_str(&span.content, span.style);
+    }
+
+    fn paint_spans<'b>(&mut self, spans: impl IntoIterator<Item = Span<'b>>) {
+        for span in spans {
+            self.paint_span(&span);
+        }
+    }
+
+    fn paint_usize(&mut self, n: usize, style: Style) {
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        let mut v = n;
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        // SAFETY: digits[i..] contains only ASCII '0'..='9'.
+        let s = unsafe { std::str::from_utf8_unchecked(&digits[i..]) };
+        self.paint_str(s, style);
+    }
+}
+
 /// Spans for the cap at the left edge of the status bar: the logo's `<>` in
 /// the brand orange and the workspace folder's name, on the theme's
 /// selection tint with a rounded right end. It anchors the bar the way VS
 /// Code's remote indicator does, and says which workspace this window is.
-pub(super) fn workspace_cap_spans(theme: crate::theme::Theme, name: &str) -> Vec<Span<'static>> {
+pub(super) fn workspace_cap_spans<'a>(theme: crate::theme::Theme, name: &'a str) -> [Span<'a>; 6] {
+    use std::borrow::Cow;
     let fill = theme.selection();
     let tones = StatusTones::new(theme, status_bar_bg(theme));
     // Measured in terminal cells, not chars: a wide name (`项目`) paints
     // twice its char count, and every offset after the cap counts cells.
-    let name: String = if status_cells(name) as usize > WORKSPACE_CAP_MAX {
+    let name: Cow<'a, str> = if status_cells(name) as usize > WORKSPACE_CAP_MAX {
         use unicode_width::UnicodeWidthChar;
         let mut s = String::new();
         let mut used = 0;
@@ -158,11 +275,15 @@ pub(super) fn workspace_cap_spans(theme: crate::theme::Theme, name: &str) -> Vec
             s.push(c);
         }
         s.push('\u{2026}');
-        s
+        Cow::Owned(s)
     } else {
-        name.to_string()
+        Cow::Borrowed(name)
     };
-    vec![
+    let name_style = Style::default()
+        .fg(tones.text)
+        .bg(fill)
+        .add_modifier(Modifier::BOLD);
+    [
         Span::styled(" ", Style::default().bg(fill)),
         Span::styled(
             "<>",
@@ -171,13 +292,9 @@ pub(super) fn workspace_cap_spans(theme: crate::theme::Theme, name: &str) -> Vec
                 .bg(fill)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!(" {name} "),
-            Style::default()
-                .fg(tones.text)
-                .bg(fill)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(" ", name_style),
+        Span::styled(name, name_style),
+        Span::styled(" ", name_style),
         Span::styled(PILL_CAP_R, Style::default().fg(fill)),
     ]
 }
@@ -338,7 +455,9 @@ impl App {
     pub(super) fn cursor_visible_phase(&self) -> bool {
         // A screen reader follows the cursor; one that vanishes half the
         // time is lost half the time.
-        self.screen_reader || self.cursor_blink.visible_phase()
+        // Without `software_cursor_blink` the terminal blinks its own caret
+        // (see `sync_caret_style`), so the frame never changes to blink.
+        self.screen_reader || !self.software_cursor_blink || self.cursor_blink.visible_phase()
     }
 
     /// Croft Loch's seams: a hairline on each boundary between two surfaces,
@@ -558,9 +677,10 @@ impl App {
         let sidebar_w = self
             .sidebar_width
             .clamp(SIDEBAR_WIDTH_MIN, max_sidebar.max(SIDEBAR_WIDTH_MIN));
-        // Persist the clamped value so subsequent drags start from where
-        // the user can actually see the splitter.
-        self.sidebar_width = sidebar_w;
+        // Clamp only this frame's rendered width, not `self.sidebar_width`: a
+        // transient narrow terminal (tmux split, resize drag, portrait phone)
+        // must not permanently collapse the user's preferred sidebar width
+        // (#1139).
 
         // Panel Alignment = Justify spans the panel across the full content
         // width (under the side bar): carve it off the bottom of `main` BEFORE
@@ -758,9 +878,10 @@ impl App {
                 }
                 SidebarView::Remote => self.remote.draw(&side_cx, usable_area, frame.buffer_mut()),
                 SidebarView::RunDebug => {
-                    // Breakpoints change from many places (F9, the gutter,
-                    // the condition and logpoint editors); syncing here keeps
-                    // the list current without a refresh at each of them.
+                    // Keep active file / runnability / launch.json count synced
+                    // whenever the focused file changes while Run & Debug stays
+                    // open (#2943), and refresh breakpoints before drawing.
+                    self.sync_run_debug_if_file_changed();
                     self.sync_breakpoint_list();
                     self.run_debug
                         .draw(&side_cx, usable_area, frame.buffer_mut())
@@ -773,8 +894,8 @@ impl App {
                     self.testing.draw(&side_cx, usable_area, frame.buffer_mut())
                 }
                 SidebarView::CodeQL => {
-                    let running = self.codeql_run.as_ref().map(|(_, since)| {
-                        (self.codeql_run_name.clone(), since.elapsed().as_secs())
+                    let running = self.codeql_jobs.run.as_ref().map(|(_, since)| {
+                        (self.codeql_jobs.run_name.clone(), since.elapsed().as_secs())
                     });
                     self.codeql.set_running(running);
                     self.codeql.draw(&side_cx, usable_area, frame.buffer_mut())
@@ -857,7 +978,7 @@ impl App {
             // tag while the caret is inside its fade window. The seated
             // navigator's caret wears its identity accent.
             self.editor.ghost_caret_labels.clear();
-            if !self.collab_carets.is_empty()
+            if !self.collab.carets.is_empty()
                 && let Some(active) = self
                     .editor
                     .path
@@ -865,12 +986,13 @@ impl App {
                     .and_then(|p| collab_file_key(&self.tree.root, p))
             {
                 let navigator_sites = self
-                    .pair_host
+                    .pair
+                    .host
                     .as_ref()
                     .map(|h| h.caret_sites())
                     .unwrap_or_default();
                 let now = std::time::Instant::now();
-                for (site, c) in &self.collab_carets {
+                for (site, c) in &self.collab.carets {
                     if c.file != active {
                         continue;
                     }
@@ -890,7 +1012,8 @@ impl App {
             // The navigator's comment boxes for the active file, same
             // hoisting rule (rows come from poll_pair's per-tick snapshot).
             let author = self
-                .pair_host
+                .pair
+                .host
                 .as_ref()
                 .map(|h| h.name().to_string())
                 .unwrap_or_default();
@@ -899,7 +1022,7 @@ impl App {
                 .path
                 .as_ref()
                 .and_then(|p| collab_file_key(&self.tree.root, p))
-                .and_then(|file| self.navigator_notes.get(&file))
+                .and_then(|file| self.pair.navigator_notes.get(&file))
                 .map(|notes| {
                     notes
                         .iter()
@@ -917,7 +1040,7 @@ impl App {
             // reviewer reading a PR with a navigator session open wants
             // both. Appended after, so a navigator note and a review
             // comment on one line keep a stable order.
-            if let Some((path, threads)) = &self.review_boxes
+            if let Some((path, threads)) = &self.review.boxes
                 && self.editor.path.as_deref() == Some(path.as_path())
             {
                 let lines = self.editor.lines.len();
@@ -957,8 +1080,8 @@ impl App {
                 }
             }
             // Pending review comments (#366) on this file, until submitted.
-            if !self.review_pending.is_empty()
-                && let Some((root, _)) = &self.review_pr
+            if !self.review.pending.is_empty()
+                && let Some((root, _)) = &self.review.pr
                 && let Some(rel) = self.editor.path.as_deref().and_then(|p| {
                     let top = self.git_worker_for_root(root).status().repo_root.clone()?;
                     p.strip_prefix(&top).ok().map(|r| {
@@ -970,7 +1093,7 @@ impl App {
                 })
             {
                 let lines = self.editor.lines.len();
-                for (i, c) in self.review_pending.iter().enumerate() {
+                for (i, c) in self.review.pending.iter().enumerate() {
                     if c.path == rel {
                         self.editor
                             .comment_boxes
@@ -1017,10 +1140,10 @@ impl App {
                     0
                 }
             };
-            if self.scrubber.is_some() && self.scrub_for != self.editor.path {
+            if self.scrub.scrubber.is_some() && self.scrub.view_for != self.editor.path {
                 self.rebuild_scrub_view();
             }
-            let paint_history = self.scrub_view.is_some();
+            let paint_history = self.scrub.view.is_some();
             let active_idx = self.editor_layout.active_dfs_index();
             let focused_area = if self.editor_layout.is_split() {
                 let mut rects = rects;
@@ -1098,7 +1221,7 @@ impl App {
             // text (#371); the tab strip stays the live one, while the breadcrumbs
             // and Outline follow the commit (see `sync_outline`).
             if paint_history
-                && let Some(view) = self.scrub_view.as_mut()
+                && let Some(view) = self.scrub.view.as_mut()
                 && self.editor.last_body.width > 0
             {
                 view.theme = self.theme;
@@ -1116,14 +1239,14 @@ impl App {
             }
             self.render_scrub_slider(frame);
             if self.focus == Pane::Editor
-                && self.completion_popup.is_some()
+                && self.completion.popup.is_some()
                 && let Some((cx, cy)) = self.editor.cursor_screen_pos()
             {
-                if let Some(popup) = self.completion_popup.as_mut() {
+                if let Some(popup) = self.completion.popup.as_mut() {
                     popup.anchor = (cx, cy);
                     popup.theme = self.theme;
                 }
-                let popup_ref = self.completion_popup.as_ref().unwrap();
+                let popup_ref = self.completion.popup.as_ref().unwrap();
                 let area = popup_ref.area_for(focused_area);
                 if area.width > 0 && area.height > 0 {
                     frame.render_widget(popup_ref, area);
@@ -1173,6 +1296,10 @@ impl App {
             self.paint_layout_icons(frame, strip_row);
         }
         crate::startup_trace::mark("editor drawn");
+        // Every tab and button of the panel starts the frame with no area,
+        // drawn or not: one that is not drawn this frame must not keep the
+        // last frame's, whose cells now belong to whatever is drawn there.
+        self.panel_hits.reset();
         if let Some(area) = terminal_area {
             // Left/Right panel alignment narrows the terminal to one half of
             // its band; paint the leftover strip with the editor background so
@@ -1221,12 +1348,13 @@ impl App {
                     let n = self.terminals.len().max(1);
                     let multi = self.terminals.len() > 1;
                     let maximized = self.terminal_pane_maximized && multi;
-                    self.clear_terminal_rail();
                     // Maximize mode: the active pane owns the panel's width
                     // minus a right rail listing every terminal (VS Code's
                     // terminal-tabs list); hidden panes drop their hit rects
                     // so clicks can't phantom-match. Otherwise: even split.
-                    let cols: Vec<Rect> = if maximized {
+                    let single_col;
+                    let multi_cols: Vec<Rect>;
+                    let cols: &[Rect] = if maximized {
                         // The rail is a fixed, very narrow switcher column:
                         // icon + 4 label characters, nothing adaptive.
                         let rail_w = TERMINAL_RAIL_W.min(content.width.saturating_sub(20));
@@ -1243,7 +1371,7 @@ impl App {
                             height: content.height,
                         };
                         self.paint_terminal_rail(frame, rail);
-                        (0..n)
+                        multi_cols = (0..n)
                             .map(|i| {
                                 if i == self.active_terminal {
                                     pane
@@ -1251,7 +1379,11 @@ impl App {
                                     Rect::default()
                                 }
                             })
-                            .collect()
+                            .collect();
+                        &multi_cols
+                    } else if n == 1 {
+                        single_col = [content];
+                        &single_col
                     } else {
                         // Collapsed panes (#313) keep a one-column strip and
                         // the rest divide what is left. Read off the panes
@@ -1261,11 +1393,12 @@ impl App {
                         let collapsed: Vec<bool> = (0..n)
                             .map(|i| self.terminals.get(i).is_some_and(|t| t.collapsed))
                             .collect();
-                        Layout::default()
+                        multi_cols = Layout::default()
                             .direction(Direction::Horizontal)
                             .constraints(terminal_pane_constraints(&collapsed))
                             .split(content)
-                            .to_vec()
+                            .to_vec();
+                        &multi_cols
                     };
                     // Theme the terminal background like VS Code's integrated
                     // terminal: prefill each pane with the theme bg before the
@@ -1308,12 +1441,6 @@ impl App {
                         }
                     }
                     let show_close = multi;
-                    self.terminal_add_buttons.clear();
-                    self.terminal_profile_buttons.clear();
-                    self.terminal_close_buttons.clear();
-                    self.terminal_label_rects.clear();
-                    self.terminal_collapse_buttons.clear();
-                    self.terminal_strip_rects.clear();
                     // Croft Loch hangs a lone terminal's `∨ +` on the tab row,
                     // just left of the panel chevron, as VS Code does: the
                     // panel's controls then share one row instead of stepping
@@ -1324,14 +1451,14 @@ impl App {
                         && self.terminals.len() == 1
                         && !self.terminals[0].collapsed
                         && strip.height == 1
-                        && !self.panel_maximize_button.is_empty())
+                        && !self.panel_hits.maximize_button.is_empty())
                     .then(|| {
                         let tabs_end = [
-                            self.problems_tab_rect,
-                            self.output_tab_rect,
-                            self.terminal_tab_rect,
-                            self.ports_tab_rect,
-                            self.captures_tab_rect,
+                            self.panel_hits.problems_tab,
+                            self.panel_hits.output_tab,
+                            self.panel_hits.terminal_tab,
+                            self.panel_hits.ports_tab,
+                            self.panel_hits.captures_tab,
                         ]
                         .iter()
                         .map(|r| r.right())
@@ -1343,7 +1470,7 @@ impl App {
                         // lays that column on the chevron's own padding, so
                         // `+` sits two cells from the chevron's glyph, the
                         // same step as between `∨` and `+`.
-                        let x1 = self.panel_maximize_button.x + 1;
+                        let x1 = self.panel_hits.maximize_button.x + 1;
                         Rect::new(x0, strip.y, x1.saturating_sub(x0), 1)
                     })
                     .filter(|slot| {
@@ -1356,12 +1483,12 @@ impl App {
                         // Hidden panes still push placeholders so a button's
                         // position in each vec names its terminal index.
                         if col.width == 0 {
-                            self.terminal_add_buttons.push(Rect::default());
-                            self.terminal_profile_buttons.push(Rect::default());
-                            self.terminal_close_buttons.push(Rect::default());
-                            self.terminal_label_rects.push(Rect::default());
-                            self.terminal_collapse_buttons.push(Rect::default());
-                            self.terminal_strip_rects.push(Rect::default());
+                            self.panel_hits.add_buttons.push(Rect::default());
+                            self.panel_hits.profile_buttons.push(Rect::default());
+                            self.panel_hits.close_buttons.push(Rect::default());
+                            self.panel_hits.pane_labels.push(Rect::default());
+                            self.panel_hits.collapse_buttons.push(Rect::default());
+                            self.panel_hits.collapsed_strips.push(Rect::default());
                             continue;
                         }
                         // A collapsed pane's whole chrome is its strip: no
@@ -1369,15 +1496,15 @@ impl App {
                         // gesture it offers is the way back out.
                         if self.terminals[i].collapsed && !maximized {
                             let strip = self.paint_terminal_collapsed_strip(frame, *col, i);
-                            self.terminal_add_buttons.push(Rect::default());
-                            self.terminal_profile_buttons.push(Rect::default());
-                            self.terminal_close_buttons.push(Rect::default());
-                            self.terminal_label_rects.push(Rect::default());
-                            self.terminal_collapse_buttons.push(Rect::default());
-                            self.terminal_strip_rects.push(strip);
+                            self.panel_hits.add_buttons.push(Rect::default());
+                            self.panel_hits.profile_buttons.push(Rect::default());
+                            self.panel_hits.close_buttons.push(Rect::default());
+                            self.panel_hits.pane_labels.push(Rect::default());
+                            self.panel_hits.collapse_buttons.push(Rect::default());
+                            self.panel_hits.collapsed_strips.push(strip);
                             continue;
                         }
-                        self.terminal_strip_rects.push(Rect::default());
+                        self.panel_hits.collapsed_strips.push(Rect::default());
                         let buttons = paint_terminal_pane_buttons(
                             frame,
                             header_slot.unwrap_or(*col),
@@ -1386,13 +1513,17 @@ impl App {
                             self.theme,
                             self.pointer_cell,
                         );
-                        self.terminal_add_buttons
+                        self.panel_hits
+                            .add_buttons
                             .push(buttons.add.unwrap_or_default());
-                        self.terminal_profile_buttons
+                        self.panel_hits
+                            .profile_buttons
                             .push(buttons.profile.unwrap_or_default());
-                        self.terminal_close_buttons
+                        self.panel_hits
+                            .close_buttons
                             .push(buttons.close.unwrap_or_default());
-                        self.terminal_collapse_buttons
+                        self.panel_hits
+                            .collapse_buttons
                             .push(buttons.collapse.unwrap_or_default());
                         // Auto/manual pane label at top-left, only with 2+ panes
                         // (a lone pane needs no name). Kept clear of the buttons.
@@ -1415,8 +1546,7 @@ impl App {
                             // keep the normal pill. The marker paints even
                             // while the pane's auto-label is still empty.
                             let receiving = self.broadcast_input
-                                && (i == self.active_terminal
-                                    || !self.terminals[i].broadcast_excluded);
+                                && self.pane_receives_broadcast(i, self.active_terminal);
                             // An agent pane wears its badge in the pill
                             // (`◆ claude ◐`, #344); the badge takes the room
                             // first and the label is clipped to what is left.
@@ -1498,41 +1628,17 @@ impl App {
                                 };
                             }
                         }
-                        self.terminal_label_rects.push(label_rect);
+                        self.panel_hits.pane_labels.push(label_rect);
                     }
                 }
                 BottomPanelTab::Problems => {
-                    // The terminals are hidden behind the PROBLEMS view; drop
-                    // their hit rects so a click never phantom-matches a pane
-                    // that isn't painted (mirrors the hidden-panel reset).
-                    self.terminal_add_buttons.clear();
-                    self.terminal_profile_buttons.clear();
-                    self.terminal_close_buttons.clear();
-                    self.terminal_label_rects.clear();
-                    self.terminal_collapse_buttons.clear();
-                    self.terminal_strip_rects.clear();
-                    self.clear_terminal_rail();
-                    for t in self.terminals.iter_mut() {
-                        t.last_area = Rect::default();
-                        t.redacted_on_screen = 0;
-                    }
+                    // The terminals are hidden behind the PROBLEMS view.
+                    self.hide_terminal_panes();
                     self.problems.draw(&panel_cx, content, frame.buffer_mut());
                     self.paint_panel_view_top(frame, content);
                 }
                 BottomPanelTab::Output => {
-                    // Same hidden-terminal reset as PROBLEMS: the OUTPUT view
-                    // covers the panes, so their hit rects must not linger.
-                    self.terminal_add_buttons.clear();
-                    self.terminal_profile_buttons.clear();
-                    self.terminal_close_buttons.clear();
-                    self.terminal_label_rects.clear();
-                    self.terminal_collapse_buttons.clear();
-                    self.terminal_strip_rects.clear();
-                    self.clear_terminal_rail();
-                    for t in self.terminals.iter_mut() {
-                        t.last_area = Rect::default();
-                        t.redacted_on_screen = 0;
-                    }
+                    self.hide_terminal_panes();
                     // Drawn from the channel as it is now (#2861): the tab may
                     // have been shown since the tick last brought it up to date.
                     self.output.sync();
@@ -1540,62 +1646,18 @@ impl App {
                     self.paint_panel_view_top(frame, content);
                 }
                 BottomPanelTab::Ports => {
-                    // Same hidden-terminal reset: the PORTS view covers the
-                    // panes, so their hit rects must not linger.
-                    self.terminal_add_buttons.clear();
-                    self.terminal_profile_buttons.clear();
-                    self.terminal_close_buttons.clear();
-                    self.terminal_label_rects.clear();
-                    self.terminal_collapse_buttons.clear();
-                    self.terminal_strip_rects.clear();
-                    self.clear_terminal_rail();
-                    for t in self.terminals.iter_mut() {
-                        t.last_area = Rect::default();
-                        t.redacted_on_screen = 0;
-                    }
+                    self.hide_terminal_panes();
                     self.ports.draw(&panel_cx, content, frame.buffer_mut());
                     self.paint_panel_view_top(frame, content);
                 }
                 BottomPanelTab::Captures => {
-                    // Same hidden-terminal reset as the PORTS arm above.
-                    self.terminal_add_buttons.clear();
-                    self.terminal_profile_buttons.clear();
-                    self.terminal_close_buttons.clear();
-                    self.terminal_label_rects.clear();
-                    self.terminal_collapse_buttons.clear();
-                    self.terminal_strip_rects.clear();
-                    self.clear_terminal_rail();
-                    for t in self.terminals.iter_mut() {
-                        t.last_area = Rect::default();
-                        t.redacted_on_screen = 0;
-                    }
+                    self.hide_terminal_panes();
                     self.captures.draw(&panel_cx, content, frame.buffer_mut());
                     self.paint_panel_view_top(frame, content);
                 }
             }
         } else {
-            self.terminal_add_buttons.clear();
-            self.terminal_profile_buttons.clear();
-            self.terminal_close_buttons.clear();
-            self.terminal_focus_button = Rect::default();
-            self.panel_maximize_button = Rect::default();
-            self.terminal_label_rects.clear();
-            self.terminal_collapse_buttons.clear();
-            self.terminal_strip_rects.clear();
-            self.clear_terminal_rail();
-            self.problems_tab_rect = Rect::default();
-            self.output_tab_rect = Rect::default();
-            self.ports_tab_rect = Rect::default();
-            self.captures_tab_rect = Rect::default();
-            self.terminal_tab_rect = Rect::default();
-            // A hidden terminal must not keep stale hit rects alive, or
-            // `terminal_at_pos` would phantom-match clicks meant for
-            // whatever now occupies those cells (mirrors the SYSTEM
-            // panel's hidden-state reset).
-            for t in self.terminals.iter_mut() {
-                t.last_area = Rect::default();
-                t.redacted_on_screen = 0;
-            }
+            self.hide_terminal_panes();
             // The panel's other views likewise: their rows would take the
             // clicks, hover and right-clicks of the editor that now fills
             // their cells (#2740).
@@ -1618,21 +1680,64 @@ impl App {
         }
 
         crate::startup_trace::mark("panel drawn");
-        // Owned snapshot: the spans borrow the status, and borrowing it
-        // through scm_worker() would pin all of &self for the whole render.
-        let scm_status = self.scm_worker().status().clone();
+        // Render the on-screen keyboard band before the status bar so the
+        // status bar can borrow `&self` fields without cloning them.
+        if let Some(osk) = self.osk.as_mut() {
+            if osk_h > 0 {
+                crate::widgets::osk::render_osk(osk, outer[1], frame.buffer_mut(), self.theme);
+            } else {
+                // Collapsed (frame too short): zero the hit rect so the
+                // invisible band can't swallow clicks.
+                osk.last_area = Rect::default();
+            }
+        }
+        // A message seen for the first time is kept, in full, in the Messages
+        // output channel, and may take the whole bar until the next key or
+        // click (#1609): elided to fit, its middle was gone for good.
+        if self.status != self.status_logged {
+            self.status_logged = self.status.clone();
+            // The idle "Ready" says nothing worth the cluster's room.
+            self.status_wide = !self.status.is_empty() && self.status != "Ready";
+            if !self.status.is_empty() {
+                crate::output::push(
+                    crate::output::CHANNEL_MESSAGES,
+                    crate::output::OutputLevel::Info,
+                    &crate::i18n::tr(&self.status),
+                );
+            }
+        }
+        self.announce_pos = None;
+        // Every clickable item of the bar starts with no area and is recorded
+        // again below where it is drawn. The update pill's hover below reads
+        // the last frame's area before we reset `status_hits`.
+        let prev_offer_hit = self.status_hits.offer;
+        self.status_hits = StatusHitAreas::default();
+
+        let status_rect = outer[2].intersection(frame.area());
+        let status_visible = status_h > 0 && status_rect.height > 0 && status_rect.width > 0;
         let status_bg = status_bar_bg(self.theme);
         let tones = StatusTones::new(self.theme, status_bg);
-        let mut spans: Vec<Span> = Vec::with_capacity(26);
-        let workspace_name = self
+        let bg_style = Style::default().bg(status_bg);
+        if status_visible {
+            let buf = frame.buffer_mut();
+            for x in status_rect.left()..status_rect.right() {
+                let cell = &mut buf[(x, status_rect.y)];
+                cell.set_symbol(" ");
+                cell.set_style(bg_style);
+            }
+        }
+        use std::borrow::Cow;
+        use std::fmt::Write as _;
+        let mut left = StatusPainter::new(frame.buffer_mut(), status_rect);
+        let workspace_name: Cow<'_, str> = self
             .workspace_root()
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.workspace_root().display().to_string());
-        spans.extend(workspace_cap_spans(self.theme, &workspace_name));
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_else(|| Cow::Owned(self.workspace_root().display().to_string()));
+        left.paint_spans(workspace_cap_spans(self.theme, &workspace_name));
         if self.overwrite_mode {
-            spans.push(Span::raw(" "));
-            spans.push(overwrite_mode_span());
+            left.paint_str(" ", Style::default());
+            left.paint_span(&overwrite_mode_span());
         }
         let redacted = self.redacted_on_screen();
         if redacted > 0 || self.redactions_revealed() {
@@ -1650,19 +1755,18 @@ impl App {
                     Color::Rgb(0x3a, 0x3f, 0x4b),
                 )
             };
-            spans.extend(status_pill(&label, self.theme.ui(bg), Color::White));
-            spans.push(Span::raw(" "));
+            left.paint_spans(status_pill(&label, self.theme.ui(bg), Color::White));
+            left.paint_str(" ", Style::default());
         }
         if let Some(span) = self.perf.status_span() {
-            spans.push(span);
+            left.paint_span(&span);
         }
         // The pill the update card rises from and Later folds it into; a
         // click opens or folds the card. Recorded as (start column, width).
-        let offer_chip_x: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
+        let offer_chip_x = left.col;
         if let Some(toast) = self.update_toast.as_ref().filter(|t| !t.ready) {
-            let hovered =
-                crate::widgets::hover::contains(self.status_offer_rect, self.pointer_cell);
-            spans.extend(crate::widgets::update_popup::pill_spans(
+            let hovered = crate::widgets::hover::contains(prev_offer_hit, self.pointer_cell);
+            left.paint_spans(crate::widgets::update_popup::pill_spans(
                 &format!(
                     "{} Update Available: v{}",
                     crate::widgets::update_popup::PACKAGE_GLYPH,
@@ -1672,17 +1776,15 @@ impl App {
                 Color::White,
             ));
         }
-        let offer_chip_end: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
-        let offer_chip =
-            (offer_chip_end > offer_chip_x).then(|| (offer_chip_x, offer_chip_end - offer_chip_x));
+        let offer_chip = (left.col > offer_chip_x).then(|| (offer_chip_x, left.col - offer_chip_x));
         if offer_chip.is_some() {
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         // Both update pills are one click target, doing what the updater
         // chord does (#865); recorded as (start column, width).
-        let update_chip_x: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
+        let update_chip_x = left.col;
         if self.any_update_ready() {
-            spans.extend(crate::widgets::update_popup::pill_spans(
+            left.paint_spans(crate::widgets::update_popup::pill_spans(
                 &format!(
                     "{} Update ready - {UPDATE_CROFT_CHORD} to relaunch",
                     crate::widgets::update_popup::READY_GLYPH
@@ -1701,8 +1803,8 @@ impl App {
         {
             // Amber, persistent: the binary predates its own source tree
             // (#242). One keypress rebuilds it in the background.
-            spans.push(Span::styled(
-                format!(
+            left.paint_str(
+                &format!(
                     " ⟳ croft {} < repo {current} - {UPDATE_CROFT_CHORD} to rebuild ",
                     env!("CROFT_GIT_HASH")
                 ),
@@ -1710,11 +1812,10 @@ impl App {
                     .bg(self.theme.ui(Color::Rgb(0x8a, 0x60, 0x00)))
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         }
-        let update_chip_end: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
-        let update_chip = (update_chip_end > update_chip_x)
-            .then(|| (update_chip_x, update_chip_end - update_chip_x));
+        let update_chip =
+            (left.col > update_chip_x).then(|| (update_chip_x, left.col - update_chip_x));
         if self.any_update_in_progress() {
             // Red + a spinning circular-arrow glyph to draw the eye to the
             // in-progress background update. It is the update's one progress
@@ -1726,93 +1827,91 @@ impl App {
                 .filter(|_| self.staged_status == UpdateStatus::InProgress)
                 .map(|s| format!(" to v{}", s.version))
                 .unwrap_or_default();
-            spans.push(Span::styled(
-                format!(
+            left.paint_str(
+                &format!(
                     " {} Updating croft{target} in the background ",
                     self.update_spinner_glyph()
                 ),
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0xff, 0x45, 0x4d)))
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         }
         if let Some(progress) = self.lsp_progress_status() {
             // A busy language server (rust-analyzer priming its crate graph,
             // etc.) is otherwise invisible: hover/completion just return empty
             // until it finishes. Surfacing "rust-analyzer: Indexing " tells
             // the user to wait rather than assume the server is dead.
-            spans.push(Span::styled(
-                format!(" ⟳ {progress} "),
+            left.paint_str(
+                &format!(" ⟳ {progress} "),
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff)))
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         }
         if let Some(label) = &self.mcp_busy_label {
             // An in-flight extension command (install + tool call on a worker
             // thread) is otherwise invisible; an animated badge says it's working.
-            spans.push(Span::styled(
-                format!(" {} {label} ", self.mcp_spinner_glyph()),
+            left.paint_str(
+                &format!(" {} {label} ", self.mcp_spinner_glyph()),
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0x2d, 0xd4, 0xbf)))
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         }
         if let Some((agent, until)) = &self.auto_approve {
-            let left = until
+            let left_secs = until
                 .saturating_duration_since(std::time::Instant::now())
                 .as_secs();
-            spans.extend(status_pill(
+            left.paint_spans(status_pill(
                 &format!(
                     "\u{2713} auto-approving {agent} {}:{:02}",
-                    left / 60,
-                    left % 60
+                    left_secs / 60,
+                    left_secs % 60
                 ),
                 self.theme.ui(Color::Rgb(0x8a, 0x60, 0x00)),
                 Color::White,
             ));
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         if let Some(chip) = self.notebook_kernel_chip() {
-            spans.push(Span::styled(
-                chip,
+            left.paint_str(
+                &chip,
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0xf3, 0x9c, 0x12)))
                     .add_modifier(Modifier::BOLD),
-            ));
+            );
         }
         // A running CodeQL query (#578): what runs and for how long, and a
         // click on it cancels the run.
         let mut codeql_chip: Option<(u16, u16)> = None;
-        if let Some((_, since)) = &self.codeql_run {
+        if let Some((_, since)) = &self.codeql_jobs.run {
             let secs = since.elapsed().as_secs();
-            let pill = status_pill(
+            let x = left.col;
+            left.paint_spans(status_pill(
                 &format!(
                     "\u{27f3} CodeQL {} {}:{:02} \u{2715}",
-                    self.codeql_run_name,
+                    self.codeql_jobs.run_name,
                     secs / 60,
                     secs % 60
                 ),
                 self.theme.ui(Color::Rgb(0x2b, 0x5d, 0x8a)),
                 Color::White,
-            );
-            let x: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
-            let w: u16 = pill.iter().map(|s| status_cells(&s.content)).sum();
-            codeql_chip = Some((x, w));
-            spans.extend(pill);
-            spans.push(Span::raw(" "));
+            ));
+            codeql_chip = Some((x, left.col - x));
+            left.paint_str(" ", Style::default());
         }
         if let Some((_, _, started)) = &self.recording {
             // A terminal recording (#356) is the other state a user can
             // leave on; it is not the macro recorder, so it has its own
             // badge and says how long it has run.
             let secs = started.elapsed().as_secs();
-            spans.extend(status_pill(
+            left.paint_spans(status_pill(
                 &format!("\u{25cf} CAST {}:{:02}", secs / 60, secs % 60),
                 self.theme.ui(Color::Rgb(0x8a, 0x1c, 0x5a)),
                 Color::White,
             ));
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         if let Some(rec) = &self.macro_recording {
             // Recording is state a user can forget they left on, so it gets a
@@ -1822,16 +1921,16 @@ impl App {
                 Some(r) => format!("● REC @{r}"),
                 None => String::from("● REC"),
             };
-            spans.extend(status_pill(
+            left.paint_spans(status_pill(
                 &label,
                 self.theme.ui(Color::Rgb(0xc0, 0x2b, 0x2b)),
                 Color::White,
             ));
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         if self.vim.enabled {
-            let (text, bg) = match self.vim.command_line() {
-                Some(cmd) => (cmd.to_string(), self.theme.ui(Color::Rgb(0x33, 0x33, 0x33))),
+            let (text, bg): (Cow<'_, str>, Color) = match self.vim.command_line() {
+                Some(cmd) => (Cow::Owned(cmd), self.theme.ui(Color::Rgb(0x33, 0x33, 0x33))),
                 None => {
                     let label = self.vim.mode_label().unwrap_or("NORMAL");
                     let bg = match self.vim.mode() {
@@ -1841,11 +1940,11 @@ impl App {
                         }
                         _ => self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff)),
                     };
-                    (label.to_string(), bg)
+                    (Cow::Borrowed(label), bg)
                 }
             };
-            spans.extend(status_pill(&text, bg, Color::White));
-            spans.push(Span::raw(" "));
+            left.paint_spans(status_pill(&text, bg, Color::White));
+            left.paint_str(" ", Style::default());
         }
         // Zones are set apart by air rather than by drawn dividers, the way
         // VS Code's status bar spaces its items: the bar reads as a few
@@ -1853,47 +1952,42 @@ impl App {
         // cell, so no click target moves.
         let zone_div = Style::default();
         let div = " ";
-        let scm_spans = git_status_spans(&scm_status, self.theme);
+        let scm_status = self.scm_worker().status();
+        let scm_present = scm_status.in_repo;
+        if scm_present {
+            left.paint_spans(git_status_spans(scm_status, self.theme));
+        }
         // The git spans open with their own air and the cap ends on its
         // rounded edge, so the spacer takes one more cell only when the
         // branch segment painted.
-        let scm_present = !scm_spans.is_empty();
-        spans.extend(scm_spans);
-        spans.push(Span::styled(
-            if scm_present {
-                format!(" {div}")
-            } else {
-                div.to_string()
-            },
-            zone_div,
-        ));
+        left.paint_str(if scm_present { "  " } else { div }, zone_div);
         // Persistent orange badge for a remote session with no dtach: it can't
         // survive a transport drop, so flag it for the whole session (rendered
         // before the transient status so a status update never hides it).
         if let Some(warning) = self.persistence_warning {
-            spans.extend(status_pill(
+            left.paint_spans(status_pill(
                 &format!("\u{26a0} {warning}"),
                 self.theme.ui(Color::Rgb(0xff, 0x9d, 0x2f)),
                 self.theme.ui(Color::Rgb(0x10, 0x13, 0x1a)),
             ));
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         // Multiplayer roster badge: how many clients are attached to this
         // persistent session, painted only when someone else is here
         // (manage them via Session: Participants, Cmd+K A).
         if self.session_participants.len() > 1 {
-            spans.extend(status_pill(
+            left.paint_spans(status_pill(
                 &format!("\u{f0c0} {} attached", self.session_participants.len()),
                 self.theme.ui(Color::Rgb(0x2f, 0x6f, 0xd0)),
                 self.theme.ui(Color::Rgb(0xff, 0xff, 0xff)),
             ));
-            spans.push(Span::raw(" "));
+            left.paint_str(" ", Style::default());
         }
         // AI-stream badge: a pilot is streaming an edit into a shared file;
         // orange like the persistence warning (attention, not decoration),
         // naming the cancel chord so the stop path is one glance away.
-        if let Some(stream) = &self.collab_stream {
-            spans.extend(status_pill(
+        if let Some(stream) = &self.collab.stream {
+            left.paint_spans(status_pill(
                 &format!(
                     "\u{23f9} {} streaming into {} (Cmd+K X to stop)",
                     stream.name, stream.file
@@ -1901,17 +1995,17 @@ impl App {
                 self.theme.ui(Color::Rgb(0xff, 0x9d, 0x2f)),
                 self.theme.ui(Color::Rgb(0x10, 0x13, 0x1a)),
             ));
-            spans.push(Span::raw(" "));
-        } else if let Some(host) = &self.pair_host {
+            left.paint_str(" ", Style::default());
+        } else if let Some(host) = &self.pair.host {
             // Resident navigator seated and idle: presence, not attention —
             // the stream badge above takes over whenever it is typing.
-            spans.push(Span::styled(
-                format!(" \u{25c6} {} seated ", host.title()),
+            left.paint_str(
+                &format!(" \u{25c6} {} seated ", host.title()),
                 Style::default()
                     .fg(self.theme.ui(Color::Rgb(0xff, 0x9d, 0x2f)))
                     .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::raw(" "));
+            );
+            left.paint_str(" ", Style::default());
         }
         // Diagnostics counts (click → PROBLEMS), VS Code-style, after git.
         // Always shown so the bar reads as a health indicator at a glance,
@@ -1919,221 +2013,99 @@ impl App {
         // that has something to say.
         let err_count = self.problems.error_count();
         let warn_count = self.problems.warning_count();
-        let diag_start_col: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
-        // diag_len is measured from the very strings that render, so the hit
-        // rect can never drift from the visible text.
-        let diag_parts: [(String, Style); 4] = [
-            (
-                String::from(" \u{ea87} "),
-                Style::default().fg(if err_count > 0 {
-                    self.theme.ui(Color::Rgb(0xf1, 0x4c, 0x4c))
-                } else {
-                    tones.dim
-                }),
-            ),
-            (
-                err_count.to_string(),
-                Style::default().fg(if err_count > 0 { tones.text } else { tones.dim }),
-            ),
-            (
-                String::from(" \u{ea6c} "),
-                Style::default().fg(if warn_count > 0 {
-                    self.theme.ui(Color::Rgb(0xe5, 0xb5, 0x4a))
-                } else {
-                    tones.dim
-                }),
-            ),
-            (
-                format!("{warn_count} "),
-                Style::default().fg(if warn_count > 0 {
-                    tones.text
-                } else {
-                    tones.dim
-                }),
-            ),
-        ];
-        let diag_len: u16 = diag_parts.iter().map(|(t, _)| status_cells(t)).sum();
-        spans.extend(diag_parts.into_iter().map(|(t, st)| Span::styled(t, st)));
-        // Transient status message (e.g. "Saved editor.rs"), no keybinding
-        // cheat-sheet — those live in F1 / the Command Palette now. Set apart
-        // and muted so commentary reads apart from the clickable clusters
-        // around it.
-        // Screen reader mode shows the announcement in the status slot, and
-        // every status passes through the UI catalog (#621). While a `Cmd+K`
-        // leader waits for its second key the slot says so, as VS Code's
-        // does; the message under it shows again once the wait ends.
-        let status_text = one_line(if let Some(waiting) = self.cmd_k_waiting_line() {
-            crate::i18n::tr(&waiting).into_owned()
-        } else if self.screen_reader && !self.announcer.line.is_empty() {
-            self.announcer.line.clone()
-        } else {
-            crate::i18n::tr(&self.status).into_owned()
-        });
-        // Paths inside the workspace read relative to it, as Quick Open and
-        // the tabs name them: `Saved src/main.rs`, not the absolute path
-        // with the workspace's own location in front. The Messages channel
-        // below keeps the message as it was said.
-        let status_text = workspace_relative(&status_text, self.workspace_root());
-        // A message seen for the first time is kept, in full, in the Messages
-        // output channel, and may take the whole bar until the next key or
-        // click (#1609): elided to fit, its middle was gone for good.
-        if self.status != self.status_logged {
-            self.status_logged = self.status.clone();
-            // The idle "Ready" says nothing worth the cluster's room.
-            self.status_wide = !self.status.is_empty() && self.status != "Ready";
-            if !self.status.is_empty() {
-                crate::output::push(
-                    crate::output::CHANNEL_MESSAGES,
-                    crate::output::OutputLevel::Info,
-                    &crate::i18n::tr(&self.status),
-                );
-            }
-        }
-        self.announce_pos = None;
-        self.status_message_rect = Rect::default();
-        let mut status_x: u16 = 0;
-        if !status_text.is_empty() {
-            spans.push(Span::styled(format!("{div} "), zone_div));
-            let x: u16 = spans.iter().map(|s| status_cells(&s.content)).sum();
-            status_x = x;
-            if status_h > 0 && x < outer[2].width {
-                self.announce_pos = Some((outer[2].x + x, outer[2].y));
-            }
-            spans.push(Span::styled(
-                status_text.clone(),
-                Style::default().fg(tones.muted),
-            ));
-        }
-
-        if let Some(osk) = self.osk.as_mut() {
-            if osk_h > 0 {
-                crate::widgets::osk::render_osk(osk, outer[1], frame.buffer_mut(), self.theme);
+        let diag_start_col = left.col;
+        left.paint_str(
+            " \u{ea87} ",
+            Style::default().fg(if err_count > 0 {
+                self.theme.ui(Color::Rgb(0xf1, 0x4c, 0x4c))
             } else {
-                // Collapsed (frame too short): zero the hit rect so the
-                // invisible band can't swallow clicks.
-                osk.last_area = Rect::default();
-            }
-        }
-
-        let status_rect = outer[2];
-        // The F1 cheat-sheet is gone; F1 / the palette still open Shortcuts.
-        self.shortcuts_hit_rect = None;
-        self.status_codeql_rect = match codeql_chip {
-            Some((x, w)) if status_h > 0 && x < status_rect.width => Rect {
-                x: status_rect.x + x,
-                y: status_rect.y,
-                width: w.min(status_rect.width - x),
-                height: 1,
-            },
-            _ => Rect::default(),
-        };
-        self.status_update_rect = match update_chip {
-            Some((x, w)) if status_h > 0 && x < status_rect.width => Rect {
-                x: status_rect.x + x,
-                y: status_rect.y,
-                width: w.min(status_rect.width - x),
-                height: 1,
-            },
-            _ => Rect::default(),
-        };
-        self.status_offer_rect = match offer_chip {
-            Some((x, w)) if status_h > 0 && x < status_rect.width => Rect {
-                x: status_rect.x + x,
-                y: status_rect.y,
-                width: w.min(status_rect.width - x),
-                height: 1,
-            },
-            _ => Rect::default(),
-        };
-        // Diagnostics hit rect (left group), for click-to-PROBLEMS.
-        self.status_diag_rect = if status_h > 0 {
-            Rect {
-                x: status_rect.x.saturating_add(diag_start_col),
-                y: status_rect.y,
-                width: diag_len.min(status_rect.width.saturating_sub(diag_start_col)),
-                height: 1,
-            }
+                tones.dim
+            }),
+        );
+        left.paint_usize(
+            err_count,
+            Style::default().fg(if err_count > 0 { tones.text } else { tones.dim }),
+        );
+        left.paint_str(
+            " \u{ea6c} ",
+            Style::default().fg(if warn_count > 0 {
+                self.theme.ui(Color::Rgb(0xe5, 0xb5, 0x4a))
+            } else {
+                tones.dim
+            }),
+        );
+        let warn_num_style = Style::default().fg(if warn_count > 0 {
+            tones.text
         } else {
-            Rect::default()
-        };
+            tones.dim
+        });
+        left.paint_usize(warn_count, warn_num_style);
+        left.paint_str(" ", warn_num_style);
+        let diag_len = left.col - diag_start_col;
 
         // ---- Right cluster: document facts, right-justified. Indentation /
         // encoding / EOL / language are clickable to change (hit rects recorded
-        // below). A hairline │ marks each seam so the segments read as
-        // separate controls, one shade brighter than the transient message so
-        // controls and commentary stop sharing a costume; the clickable ones
-        // take a hover fill under the pointer (spans are built after `rx` is
-        // known, below, so hover can be computed against this frame's rects).
-        // The active file's coverage rides the Ln/Col readout (#263): that
-        // segment is not a click target, so the clickable ones keep their
-        // indices.
-        let coverage = self
-            .editor
-            .coverage
-            .as_ref()
-            .and_then(|l| l.percent)
-            .map(|p| format!(" \u{b7} {p:.0}% covered"))
-            .unwrap_or_default();
+        // below). Measured into stack buffers so steady-state frames allocate
+        // nothing (#2062).
+        let mut pos_buf = StackFmt::<96>::new();
+        let _ = write!(
+            pos_buf,
+            " Ln {}, Col {}",
+            self.editor.cursor_row + 1,
+            self.editor.cursor_visual_col(),
+        );
+        if let Some(p) = self.editor.coverage.as_ref().and_then(|l| l.percent) {
+            let _ = write!(pos_buf, " \u{b7} {p:.0}% covered");
+        }
+        // The file refuses this user's writes (#1379).
+        if self.editor.write_protected {
+            let _ = pos_buf.write_str(" \u{b7} Read-only");
+        }
         // Column Selection Mode (#1560) rides the same segment, as VS Code
         // shows it beside the position.
-        let column_mode = if self.editor.column_selection_mode {
-            " \u{b7} Column Selection"
-        } else {
-            ""
-        };
+        if self.editor.column_selection_mode {
+            let _ = pos_buf.write_str(" \u{b7} Column Selection");
+        }
+        let _ = pos_buf.write_str(" ");
+        let pos_str = pos_buf.as_str();
+
+        let indent = self.editor.indent_style();
+        let mut indent_buf = StackFmt::<24>::new();
+        let _ = write!(
+            indent_buf,
+            "{}: {}",
+            if indent.use_spaces {
+                "Spaces"
+            } else {
+                "Tab Size"
+            },
+            indent.width,
+        );
+        let indent_label = indent_buf.as_str();
+        let encoding_label = self.editor.encoding.name();
+        let eol_label = self.editor.eol.label();
+        let lang_label = self.editor.language_label();
         let language_icon = {
-            let name = self
+            let name: Cow<'_, str> = self
                 .editor
                 .path
                 .as_deref()
                 .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let suffix = name
-                .rfind('.')
-                .map(|i| name[i..].to_string())
-                .unwrap_or_default();
-            crate::icons::for_path(&name, &suffix)
+                .map(|n| n.to_string_lossy())
+                .unwrap_or(Cow::Borrowed(""));
+            let suffix = name.rfind('.').map_or("", |i| &name[i..]);
+            crate::icons::for_path(&name, suffix)
         };
-        let mut seg_texts: Vec<String> = vec![
-            format!(
-                " Ln {}, Col {}{coverage}{}{column_mode} ",
-                self.editor.cursor_row + 1,
-                self.editor.cursor_visual_col(),
-                // The file refuses this user's writes (#1379).
-                if self.editor.write_protected {
-                    " \u{b7} Read-only"
-                } else {
-                    ""
-                }
-            ),
-            format!(" {} ", self.editor.indent_style().label()),
-            format!(" {} ", self.editor.encoding.name()),
-            format!(" {} ", self.editor.eol.label()),
-            // The language rides a pill with the file's own icon, the
-            // right-hand counterpart of the workspace cap.
-            format!(
-                "{PILL_CAP_L}{} {}{PILL_CAP_R}",
-                language_icon.glyph,
-                self.editor.language_label()
-            ),
-        ];
+        let mut lang_glyph_utf8 = [0u8; 4];
+        let lang_glyph_str = language_icon.glyph.encode_utf8(&mut lang_glyph_utf8);
+
         // `2 agents · 1 waiting` (#344), only while an agent is seated; a
         // click focuses the waiting pane.
         let (seated, waiting) = self.agent_counts();
-        // The review queue rides the same chip (#345): a file an agent
-        // changed while you were looking elsewhere is the thing you most
-        // need to be told about, and it outlives the agent's own pane.
-        // The set the Explorer is drawing, not a fresh count off the ledger:
-        // this is the per-frame render path, and `unreviewed_files` clones
-        // every path to build a set it then throws away. Reading the cache
-        // also makes the chip and the dots the SAME number by construction
-        // rather than by two code paths agreeing.
+        // The review queue rides the same chip (#345): reading the cache
+        // avoids cloning every path per frame and keeps chip and dots equal.
         let unreviewed = self.tree.agent_touched.len();
-        if seated > 0 || unreviewed > 0 {
-            // With nothing seated the agent half would read "0 agents",
-            // which is not what the chip is reporting any more: the queue
-            // outlives the pane, so the chip becomes the queue's.
+        let agents_seg: Option<String> = if seated > 0 || unreviewed > 0 {
             let agents_part = if seated > 0 {
                 format!(
                     "{seated} agent{}{}",
@@ -2148,8 +2120,6 @@ impl App {
                 String::new()
             };
             let review_part = if unreviewed > 0 {
-                // A "+" when the watcher dropped events: the count is a
-                // floor, and a bare number would read as a total.
                 format!(
                     "{unreviewed}{} to review",
                     if self.agent_ledger.may_be_incomplete() {
@@ -2166,23 +2136,53 @@ impl App {
                 (false, true) => agents_part,
                 _ => review_part,
             };
-            seg_texts.push(format!(" \u{25c6} {joined} "));
-        }
-        let widths: Vec<u16> = seg_texts.iter().map(|s| status_cells(s)).collect();
+            Some(format!(" \u{25c6} {joined} "))
+        } else {
+            None
+        };
+        let widths: [u16; 6] = [
+            status_cells(pos_str),
+            status_cells(indent_label) + 2,
+            status_cells(encoding_label) + 2,
+            status_cells(eol_label) + 2,
+            status_cells(PILL_CAP_L)
+                + status_cells(lang_glyph_str)
+                + 1
+                + status_cells(lang_label)
+                + status_cells(PILL_CAP_R),
+            agents_seg.as_deref().map_or(0, status_cells),
+        ];
+        let seg_count: usize = if agents_seg.is_some() { 6 } else { 5 };
         // One cell of margin after the last segment, so the language pill's
         // rounded end does not touch the frame edge.
         let mut right_total: u16 =
-            widths.iter().sum::<u16>() + (seg_texts.len() as u16 - 1) + STATUS_RIGHT_MARGIN;
-        // The right cluster paints OVER the left paragraph, so an over-long
-        // transient loses exactly its tail — for "Opened <deep path>" that
-        // was the filename, the one informative part (#100). Middle-elide
-        // the transient (always the last span) into the room that survives.
+            widths[..seg_count].iter().sum::<u16>() + (seg_count as u16 - 1) + STATUS_RIGHT_MARGIN;
+
+        // Transient status message (e.g. "Saved editor.rs"), no keybinding
+        // cheat-sheet — those live in F1 / the Command Palette now.
+        // Screen reader mode shows the announcement in the status slot, and
+        // every status passes through the UI catalog (#621).
+        let waiting_owned = self.cmd_k_waiting_line();
+        let raw_status: Cow<'_, str> = if let Some(waiting) = waiting_owned.as_deref() {
+            crate::i18n::tr(waiting)
+        } else if self.screen_reader && !self.announcer.line.is_empty() {
+            Cow::Borrowed(self.announcer.line.as_str())
+        } else {
+            crate::i18n::tr(&self.status)
+        };
+        let status_line = one_line(raw_status);
+        // Paths inside the workspace read relative to it, as Quick Open and
+        // the tabs name them: `Saved src/main.rs`, not the absolute path.
+        let status_text = workspace_relative(&status_line, self.workspace_root());
+        let mut announce_pos = None;
+        let mut msg_hit = Rect::default();
         if !status_text.is_empty() {
-            let left_fixed: u16 = spans
-                .iter()
-                .take(spans.len().saturating_sub(1))
-                .map(|s| status_cells(&s.content))
-                .sum();
+            left.paint_str("  ", zone_div);
+            let status_x = left.col;
+            let left_fixed = left.col;
+            if status_visible && status_x < status_rect.width {
+                announce_pos = Some((status_rect.x + status_x, status_rect.y));
+            }
             let fits_beside = |right: u16| {
                 status_rect
                     .width
@@ -2192,168 +2192,185 @@ impl App {
             };
             // A fresh message that does not fit beside the cluster takes the
             // cluster's room until the next key or click (#1609).
-            let text_cells = |t: &str| unicode_width::UnicodeWidthStr::width(t) as u16;
-            if self.status_wide && text_cells(&status_text) > fits_beside(right_total) {
+            let text_w = status_cells(&status_text);
+            if self.status_wide && text_w > fits_beside(right_total) {
                 right_total = 0;
             }
             let avail = fits_beside(right_total);
-            if let Some(last) = spans.last_mut()
-                && text_cells(&last.content) > avail
-            {
-                // Keep the message's dim style through the elision so a
-                // truncated transient doesn't suddenly brighten.
-                *last = Span::styled(elide_middle(&status_text, avail as usize), last.style);
-            }
-            if status_h > 0 && status_x < status_rect.width {
-                let shown = spans.last().map_or(0, |l| text_cells(&l.content));
-                self.status_message_rect = Rect {
+            let shown_text: Cow<'_, str> = if text_w > avail {
+                Cow::Owned(elide_middle(&status_text, avail as usize))
+            } else {
+                Cow::Borrowed(&status_text)
+            };
+            left.paint_str(&shown_text, Style::default().fg(tones.muted));
+            if status_visible && status_x < status_rect.width {
+                let shown = status_cells(&shown_text);
+                msg_hit = Rect {
                     x: status_rect.x + status_x,
                     y: status_rect.y,
                     width: shown.min(status_rect.width - status_x),
-                    height: 1,
+                    height: status_rect.height,
                 };
             }
         }
 
-        // Left fills the whole bar (background + left text); the right cluster
-        // overwrites the right portion.
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(status_bg)),
-            status_rect,
-        );
-        // Reset clickable rects; re-record only when the right cluster fits.
-        self.status_indent_rect = Rect::default();
-        self.status_encoding_rect = Rect::default();
-        self.status_eol_rect = Rect::default();
-        self.status_language_rect = Rect::default();
-        self.status_agents_rect = Rect::default();
-        self.status_position_rect = Rect::default();
-        if status_h > 0 && right_total > 0 && right_total <= status_rect.width {
+        self.announce_pos = announce_pos;
+        if status_visible {
+            let chip = |(x, w): (u16, u16)| {
+                (x < status_rect.width).then(|| Rect {
+                    x: status_rect.x + x,
+                    y: status_rect.y,
+                    width: w.min(status_rect.width - x),
+                    height: status_rect.height,
+                })
+            };
+            let hits = &mut self.status_hits;
+            hits.message = msg_hit;
+            hits.codeql = codeql_chip.and_then(chip).unwrap_or_default();
+            hits.update = update_chip.and_then(chip).unwrap_or_default();
+            hits.offer = offer_chip.and_then(chip).unwrap_or_default();
+            hits.diagnostics = Rect {
+                x: status_rect.x.saturating_add(diag_start_col),
+                y: status_rect.y,
+                width: diag_len.min(status_rect.width.saturating_sub(diag_start_col)),
+                height: status_rect.height,
+            };
+        }
+
+        // The right cluster paints OVER the left bar, only when it fits.
+        if status_visible && right_total > 0 && right_total <= status_rect.width {
             let rx = status_rect.right() - right_total;
-            if self.status_message_rect.right() > rx {
-                self.status_message_rect.width = rx.saturating_sub(self.status_message_rect.x);
+            if self.status_hits.message.right() > rx {
+                self.status_hits.message.width = rx.saturating_sub(self.status_hits.message.x);
             }
-            // The right cluster paints OVER the left paragraph, so the
-            // diagnostics hit rect must stop where it starts. Clipped only to
-            // the frame edge, it went on answering for cells that now read
-            // "Ln 1, Col 1" — opening PROBLEMS from a click on the position
-            // readout, with the counts it claimed not even on screen.
-            if self.status_codeql_rect.x >= rx {
-                self.status_codeql_rect = Rect::default();
-            } else if self.status_codeql_rect.right() > rx {
-                self.status_codeql_rect.width = rx - self.status_codeql_rect.x;
+            // The right cluster paints OVER the left bar, so any hit rect
+            // behind it must stop where it starts.
+            let hits = &mut self.status_hits;
+            for area in [
+                &mut hits.codeql,
+                &mut hits.update,
+                &mut hits.offer,
+                &mut hits.diagnostics,
+            ] {
+                *area = ends_before(*area, rx);
             }
-            if self.status_update_rect.x >= rx {
-                self.status_update_rect = Rect::default();
-            } else if self.status_update_rect.right() > rx {
-                self.status_update_rect.width = rx - self.status_update_rect.x;
+            let right_rect = Rect {
+                x: rx,
+                y: status_rect.y,
+                width: right_total,
+                height: status_rect.height,
+            };
+            {
+                let buf = frame.buffer_mut();
+                for x in right_rect.left()..right_rect.right() {
+                    let cell = &mut buf[(x, right_rect.y)];
+                    cell.set_symbol(" ");
+                    cell.set_style(bg_style);
+                }
             }
-            if self.status_offer_rect.x >= rx {
-                self.status_offer_rect = Rect::default();
-            } else if self.status_offer_rect.right() > rx {
-                self.status_offer_rect.width = rx - self.status_offer_rect.x;
-            }
-            if self.status_diag_rect.x >= rx {
-                // Entirely behind the cluster: not on screen, so not a target.
-                self.status_diag_rect = Rect::default();
-            } else if self.status_diag_rect.right() > rx {
-                self.status_diag_rect.width = rx - self.status_diag_rect.x;
-            }
-            // Build the spans now that x positions are known. The settings
-            // (indentation, encoding, line endings) are muted; the position
-            // reads its numbers in the text tone over dim labels; the
-            // language sits in a pill. A clickable segment takes a fill
-            // under the pointer, the same affordance as the activity bar.
-            // Ln/Col (index 0) opens Go to Line, so it hovers like the rest.
-            // Hit rects recorded in the same pass.
             let seg_style = Style::default().fg(tones.muted);
             let lift = match self.theme.surfaces() {
                 Some(s) => s.hairline(),
                 None => self.theme.ui(Color::Rgb(0x2a, 0x31, 0x40)),
             };
             let hover_style = Style::default().bg(lift).fg(tones.text);
-            let mut right: Vec<Span> = Vec::with_capacity(seg_texts.len() * 4);
+            let mut right = StatusPainter::new(frame.buffer_mut(), right_rect);
             let mut cx = rx;
-            for (i, text) in seg_texts.iter().enumerate() {
+            for (i, &w) in widths[..seg_count].iter().enumerate() {
                 if i > 0 {
-                    right.push(Span::styled(div, zone_div));
+                    right.paint_str(div, zone_div);
                     cx = cx.saturating_add(1);
                 }
                 let r = Rect {
                     x: cx,
                     y: status_rect.y,
-                    width: widths[i],
-                    height: 1,
+                    width: w,
+                    height: status_rect.height,
                 };
                 let hovered = self
                     .pointer_cell
                     .is_some_and(|(pc, pr)| rect_contains(r, pc, pr));
-                if i == 4 {
-                    // The language pill: lit in the selection tint under
-                    // the pointer, so it hovers like the workspace cap reads.
-                    let fill = if hovered {
-                        self.theme.selection()
-                    } else {
-                        lift
-                    };
-                    let label = self.editor.language_label();
-                    right.push(Span::styled(PILL_CAP_L, Style::default().fg(fill)));
-                    right.push(Span::styled(
-                        language_icon.glyph.to_string(),
-                        Style::default().fg(language_icon.color).bg(fill),
-                    ));
-                    right.push(Span::styled(
-                        format!(" {label}"),
-                        Style::default().fg(tones.text).bg(fill),
-                    ));
-                    right.push(Span::styled(PILL_CAP_R, Style::default().fg(fill)));
-                } else if i == 0 && !hovered {
-                    // Numbers in the text tone, the words around them dim.
-                    let mut run = String::new();
-                    let mut run_digit = false;
-                    for c in text.chars() {
-                        let d = c.is_ascii_digit();
-                        if d != run_digit && !run.is_empty() {
-                            right.push(Span::styled(
-                                std::mem::take(&mut run),
-                                Style::default().fg(if run_digit { tones.text } else { tones.dim }),
-                            ));
-                        }
-                        run_digit = d;
-                        run.push(c);
-                    }
-                    if !run.is_empty() {
-                        right.push(Span::styled(
-                            run,
-                            Style::default().fg(if run_digit { tones.text } else { tones.dim }),
-                        ));
-                    }
-                } else {
-                    right.push(Span::styled(
-                        text.clone(),
-                        if hovered { hover_style } else { seg_style },
-                    ));
-                }
+                let style = if hovered { hover_style } else { seg_style };
                 match i {
-                    0 => self.status_position_rect = r,
-                    1 => self.status_indent_rect = r,
-                    2 => self.status_encoding_rect = r,
-                    3 => self.status_eol_rect = r,
-                    4 => self.status_language_rect = r,
-                    5 => self.status_agents_rect = r,
+                    0 if !hovered => {
+                        // Numbers in the text tone, the words around them dim.
+                        let mut run_start = 0;
+                        let mut run_digit = false;
+                        for (idx, ch) in pos_str.char_indices() {
+                            let d = ch.is_ascii_digit();
+                            if idx > run_start && d != run_digit {
+                                right.paint_str(
+                                    &pos_str[run_start..idx],
+                                    Style::default().fg(if run_digit {
+                                        tones.text
+                                    } else {
+                                        tones.dim
+                                    }),
+                                );
+                                run_start = idx;
+                            }
+                            run_digit = d;
+                        }
+                        if run_start < pos_str.len() {
+                            right.paint_str(
+                                &pos_str[run_start..],
+                                Style::default().fg(if run_digit { tones.text } else { tones.dim }),
+                            );
+                        }
+                    }
+                    0 => right.paint_str(pos_str, hover_style),
+                    1 => {
+                        right.paint_str(" ", style);
+                        right.paint_str(indent_label, style);
+                        right.paint_str(" ", style);
+                    }
+                    2 => {
+                        right.paint_str(" ", style);
+                        right.paint_str(encoding_label, style);
+                        right.paint_str(" ", style);
+                    }
+                    3 => {
+                        right.paint_str(" ", style);
+                        right.paint_str(eol_label, style);
+                        right.paint_str(" ", style);
+                    }
+                    4 => {
+                        // The language pill: lit in the selection tint under
+                        // the pointer, so it hovers like the workspace cap reads.
+                        let fill = if hovered {
+                            self.theme.selection()
+                        } else {
+                            lift
+                        };
+                        let cap_style = Style::default().fg(fill);
+                        let text_style = Style::default().fg(tones.text).bg(fill);
+                        right.paint_str(PILL_CAP_L, cap_style);
+                        right.paint_str(
+                            lang_glyph_str,
+                            Style::default().fg(language_icon.color).bg(fill),
+                        );
+                        right.paint_str(" ", text_style);
+                        right.paint_str(lang_label, text_style);
+                        right.paint_str(PILL_CAP_R, cap_style);
+                    }
+                    5 => {
+                        if let Some(ref agents) = agents_seg {
+                            right.paint_str(agents, style);
+                        }
+                    }
                     _ => {}
                 }
-                cx = cx.saturating_add(widths[i]);
+                match i {
+                    0 => self.status_hits.position = r,
+                    1 => self.status_hits.indent = r,
+                    2 => self.status_hits.encoding = r,
+                    3 => self.status_hits.eol = r,
+                    4 => self.status_hits.language = r,
+                    5 => self.status_hits.agents = r,
+                    _ => {}
+                }
+                cx = cx.saturating_add(w);
             }
-            frame.render_widget(
-                Paragraph::new(Line::from(right)).style(Style::default().bg(status_bg)),
-                Rect {
-                    x: rx,
-                    y: status_rect.y,
-                    width: right_total,
-                    height: status_rect.height,
-                },
-            );
         }
 
         // Terminal-pane inline image: sync after the panes have painted so
@@ -2387,7 +2404,7 @@ impl App {
                 frame.render_widget(&*popup, area);
             }
         }
-        if let Some(popup) = self.hover_popup.as_mut() {
+        if let Some(popup) = self.hover.popup.as_mut() {
             popup.theme = self.theme;
             let area = popup.area_for(frame.area());
             popup.last_area = area;
@@ -2416,6 +2433,7 @@ impl App {
         self.render_broadcast_confirm(frame);
         self.render_terminal_paste_confirm(frame);
         self.render_run_block_confirm(frame);
+        self.render_rerun_command_confirm(frame);
         self.render_unsaved_confirm(frame);
         self.render_lossy_save_confirm(frame);
         self.render_editor_find(frame);
@@ -2441,6 +2459,7 @@ impl App {
         // The startup unsupported-terminal nudge renders last so it sits above
         // every other overlay until the user dismisses it.
         self.render_approval_popup(frame);
+        self.render_message_card(frame);
         self.render_terminal_warning(frame);
         self.drop_covered_update_controls(frame.buffer_mut());
 
@@ -2716,7 +2735,8 @@ impl App {
                     )),
                     diagnostic,
                     item: self
-                        .completion_popup
+                        .completion
+                        .popup
                         .as_ref()
                         .and_then(|c| c.selected_item())
                         .map(|c| c.label.clone()),
@@ -2814,6 +2834,13 @@ impl App {
             (tr(title), item)
         };
         let yes_no = |yes: &str| format!("{}. {}", tr(yes), tr("N or Escape, no"));
+        if let Some(card) = &self.message_card {
+            return Some(said(
+                &card.title,
+                std::slice::from_ref(&card.text),
+                &[tr("Escape closes. C copies")],
+            ));
+        }
         if self.pending_terminal_warning {
             return Some(said(
                 "Unsupported terminal",
@@ -2932,6 +2959,23 @@ impl App {
                 ],
             ));
         }
+        if let Some(pending) = &self.pending_rerun_command {
+            let title = if !pending.authenticated {
+                "Re-run unverified command?"
+            } else if pending.destructive {
+                "Re-run command? It looks destructive"
+            } else {
+                "Re-run command?"
+            };
+            return Some(said(
+                title,
+                &[
+                    format!("{} {}", tr("in pane"), pending.pane_name),
+                    pending.cmd.lines().collect::<Vec<_>>().join("; "),
+                ],
+                &[yes_no("Y, yes, run")],
+            ));
+        }
         if let Some(block) = &self.pending_run_block {
             let title = if block.destructive {
                 "Run this block? It looks destructive"
@@ -2981,12 +3025,7 @@ impl App {
             ));
         }
         if self.pending_broadcast_enable {
-            let receiving = self
-                .terminals
-                .iter()
-                .filter(|t| !t.broadcast_excluded)
-                .count()
-                .max(1);
+            let receiving = self.broadcast_target_count().max(1);
             return Some(said(
                 "Broadcast input to all panes?",
                 &[format!(
@@ -3006,9 +3045,11 @@ impl App {
                 tr("Files are rewritten on disk"),
             ];
             if skipped > 0 {
-                parts.push(format!(
-                    "{skipped} open file(s) with unsaved changes will be skipped"
-                ));
+                parts.push(
+                    self.replace_all_skip_notice(skipped)
+                        .trim_end_matches('.')
+                        .to_string(),
+                );
             }
             return Some(said(
                 "Replace all?",
@@ -3351,17 +3392,27 @@ impl App {
 
     /// Accessibility: Toggle Screen Reader Mode (#621), persisted.
     pub(super) fn toggle_screen_reader(&mut self) {
-        self.screen_reader = !self.screen_reader;
-        self.announcer.reset();
-        self.a11y_event = None;
+        self.set_screen_reader(!self.screen_reader);
         self.status = String::from(if self.screen_reader {
             "Screen reader mode: on"
         } else {
             "Screen reader mode: off"
         });
-        if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_screen_reader(self.screen_reader));
-        }
+        let on = self.screen_reader;
+        let saved = if cfg!(test) {
+            Ok(())
+        } else {
+            crate::prefs::save_screen_reader(on)
+        };
+        self.note_saved_setting(saved, |s| s.screen_reader = on);
+    }
+
+    /// Turn screen reader mode on or off: the toggle, and a settings reload
+    /// that changed it (#2907). What was being announced starts over.
+    pub(super) fn set_screen_reader(&mut self, on: bool) {
+        self.screen_reader = on;
+        self.announcer.reset();
+        self.a11y_event = None;
     }
 
     /// Where screen reader mode parks the cursor when no caret is showing:

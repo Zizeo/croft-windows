@@ -1109,10 +1109,7 @@ fn poll_until(session: &mut DapSession, log: &Path, done: impl Fn(&[Value]) -> b
 /// literal) as its `exceptionBreakpointFilters`, or with none when
 /// `filters` is empty; polled until it has had `configurationDone`.
 fn exception_filter_session(filters: &str) -> Option<(DapSession, tempfile::TempDir, PathBuf)> {
-    std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .ok()?;
+    let py = python_for_fake_dap()?;
     let caps = if filters.is_empty() {
         String::from("{}")
     } else {
@@ -1128,7 +1125,7 @@ fn exception_filter_session(filters: &str) -> Option<(DapSession, tempfile::Temp
     std::fs::write(&path, script).unwrap();
     let log = tmp.path().join("requests.jsonl");
     let mut session = DapSession::launch_with(
-        "python3",
+        py,
         &[path.display().to_string(), log.display().to_string()],
         tmp.path(),
         json!({"type": "request", "command": "launch", "arguments": {}}),
@@ -1268,13 +1265,9 @@ fn an_adapter_without_exception_filters_has_nothing_to_toggle() {
 /// stays open (and fetched) at the next stop until it is closed.
 #[test]
 fn an_expensive_scope_is_fetched_only_once_opened() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    let Some(py) = python_for_fake_dap() else {
         return;
-    }
+    };
     let script = FAKE_DAP.replace(
         "    elif c == \"disconnect\":",
         r#"    elif c == "stackTrace":
@@ -1294,7 +1287,7 @@ fn an_expensive_scope_is_fetched_only_once_opened() {
     std::fs::write(&path, script).unwrap();
     let log = tmp.path().join("requests.jsonl");
     let mut session = DapSession::launch_with(
-        "python3",
+        py,
         &[path.display().to_string(), log.display().to_string()],
         tmp.path(),
         json!({"type": "request", "command": "launch", "arguments": {}}),
@@ -1356,13 +1349,9 @@ fn an_expensive_scope_is_fetched_only_once_opened() {
 /// disconnect leaves the process running.
 #[test]
 fn goroutines_list_and_select_and_an_attach_disconnects_softly() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    let Some(py) = python_for_fake_dap() else {
         return;
-    }
+    };
     let script = FAKE_DAP.replace(
         "    elif c == \"disconnect\":",
         r#"    elif c == "threads":
@@ -1379,7 +1368,7 @@ fn goroutines_list_and_select_and_an_attach_disconnects_softly() {
     std::fs::write(&path, script).unwrap();
     let log = tmp.path().join("requests.jsonl");
     let mut session = DapSession::launch_with(
-        "python3",
+        py,
         &[path.display().to_string(), log.display().to_string()],
         tmp.path(),
         json!({"type": "request", "command": "attach", "arguments": {"processId": 77}}),
@@ -1430,13 +1419,9 @@ fn goroutines_list_and_select_and_an_attach_disconnects_softly() {
 /// Changes turns a variable into a data breakpoint.
 #[test]
 fn breakpoint_kinds_reach_the_adapter() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    let Some(py) = python_for_fake_dap() else {
         return;
-    }
+    };
     let tmp = tempfile::tempdir().unwrap();
     let script = tmp.path().join("fake_dap.py");
     std::fs::write(&script, FAKE_DAP).unwrap();
@@ -1453,7 +1438,7 @@ fn breakpoint_kinds_reach_the_adapter() {
         }],
     );
     let mut session = DapSession::launch_with(
-        "python3",
+        py,
         &[script.display().to_string(), log.display().to_string()],
         tmp.path(),
         json!({"type": "request", "command": "launch", "arguments": {}}),
@@ -1529,13 +1514,9 @@ fn breakpoint_kinds_reach_the_adapter() {
 /// what was thrown, and the answer comes back as one event.
 #[test]
 fn an_exception_stop_reports_what_was_thrown() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    let Some(py) = python_for_fake_dap() else {
         return;
-    }
+    };
     let script = FAKE_DAP
         .replace(r#""reason": "breakpoint""#, r#""reason": "exception""#)
         .replace(
@@ -1554,7 +1535,7 @@ fn an_exception_stop_reports_what_was_thrown() {
     std::fs::write(&path, script).unwrap();
     let log = tmp.path().join("requests.jsonl");
     let mut session = DapSession::launch_with(
-        "python3",
+        py,
         &[path.display().to_string(), log.display().to_string()],
         tmp.path(),
         json!({"type": "request", "command": "launch", "arguments": {}}),
@@ -1615,7 +1596,7 @@ fn one_stop_then_disconnect(
     std::fs::write(&path, script).unwrap();
     let log = tmp.path().join("requests.jsonl");
     let mut session = DapSession::launch_with(
-        "python3",
+        python_for_fake_dap().expect("python available"),
         &[path.display().to_string(), log.display().to_string()],
         tmp.path(),
         json!({"type": "request", "command": "launch", "arguments": {}}),
@@ -1657,11 +1638,7 @@ fn one_stop_then_disconnect(
 /// sends no such request and reports no exception.
 #[test]
 fn a_breakpoint_stop_does_not_ask_what_was_thrown() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if python_for_fake_dap().is_none() {
         return;
     }
     let (reqs, summaries) = one_stop_then_disconnect("breakpoint", true);
@@ -1677,11 +1654,7 @@ fn a_breakpoint_stop_does_not_ask_what_was_thrown() {
 /// which it would answer with an error.
 #[test]
 fn an_exception_stop_skips_exception_info_the_adapter_lacks() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if python_for_fake_dap().is_none() {
         return;
     }
     let (reqs, summaries) = one_stop_then_disconnect("exception", false);
@@ -1726,7 +1699,7 @@ def stopped():"#,
     std::fs::write(&path, script).unwrap();
     let log = tmp.path().join("requests.jsonl");
     let session = DapSession::launch_with(
-        "python3",
+        python_for_fake_dap().expect("python available"),
         &[path.display().to_string(), log.display().to_string()],
         tmp.path(),
         json!({"type": "request", "command": "launch", "arguments": {}}),
@@ -1758,7 +1731,7 @@ fn step_in_targets_session(supported: bool) -> (tempfile::TempDir, PathBuf, DapS
     std::fs::write(&path, script).unwrap();
     let log = tmp.path().join("requests.jsonl");
     let mut session = DapSession::launch_with(
-        "python3",
+        python_for_fake_dap().expect("python available"),
         &[path.display().to_string(), log.display().to_string()],
         tmp.path(),
         json!({"type": "request", "command": "launch", "arguments": {}}),
@@ -1777,11 +1750,25 @@ fn step_in_targets_session(supported: bool) -> (tempfile::TempDir, PathBuf, DapS
     (tmp, log, session)
 }
 
+fn python_for_fake_dap() -> Option<&'static str> {
+    static FOUND: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["python3", "python"]
+        } else {
+            &["python3"]
+        };
+        candidates.iter().copied().find(|cmd| {
+            std::process::Command::new(cmd)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+    })
+}
+
 fn python3_missing() -> bool {
-    std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
+    python_for_fake_dap().is_none()
 }
 
 /// #1543: Step Into Target asks for the paused frame's calls, surfaces
@@ -1943,11 +1930,7 @@ fn exception_info_after(
 /// reply until that request, so the order is fixed.
 #[test]
 fn an_exception_reply_that_arrives_after_the_stop_ended_is_dropped() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if python_for_fake_dap().is_none() {
         return;
     }
     let arms = r#"    elif c == "exceptionInfo":
@@ -1982,11 +1965,7 @@ fn an_exception_reply_that_arrives_after_the_stop_ended_is_dropped() {
 /// summary.
 #[test]
 fn an_older_stops_exception_reply_does_not_overwrite_the_newer_ones() {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if python_for_fake_dap().is_none() {
         return;
     }
     let arms = r#"    elif c == "exceptionInfo":
@@ -2748,4 +2727,185 @@ fn attach_delve_server_talks_to_the_headless_delve_directly() {
     assert_eq!(got[1]["command"], "attach");
     assert_eq!(got[1]["arguments"]["mode"], "remote");
     assert!(session.attached);
+}
+
+/// #1397: a pytest Debug Test launch requests `["uncaught", "userUnhandled"]`
+/// so debugpy stops at failing user assertions, auto-continues pytest's
+/// trailing `SystemExit` inside `pytest/__main__.py` without surfacing a pause,
+/// and still surfaces real exception stops in user test code.
+#[test]
+fn pytest_debug_test_uses_user_unhandled_and_skips_pytest_system_exit() {
+    let Some(py) = python_for_fake_dap() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let script_path = tmp.path().join("fake_pytest_dap.py");
+    let log = tmp.path().join("requests.jsonl");
+    let script = r#"
+import json, sys
+
+log_path = sys.argv[1]
+mode = sys.argv[2]
+seq = 0
+
+def send(obj):
+    global seq
+    seq += 1
+    obj["seq"] = seq
+    data = json.dumps(obj).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+    sys.stdout.buffer.flush()
+
+def reply(req, body=None):
+    msg = {"type": "response", "request_seq": req["seq"], "command": req["command"], "success": True}
+    if body is not None:
+        msg["body"] = body
+    send(msg)
+
+while True:
+    hdr = b""
+    while b"\r\n\r\n" not in hdr:
+        ch = sys.stdin.buffer.read(1)
+        if not ch:
+            sys.exit(0)
+        hdr += ch
+    length = 0
+    for line in hdr.decode().splitlines():
+        if line.lower().startswith("content-length:"):
+            length = int(line.split(":", 1)[1].strip())
+    req = json.loads(sys.stdin.buffer.read(length))
+    with open(log_path, "a") as f:
+        f.write(json.dumps(req) + "\n")
+    cmd = req["command"]
+    if cmd == "initialize":
+        reply(req, {
+            "supportsExceptionInfoRequest": True,
+            "exceptionBreakpointFilters": [
+                {"filter": "raised", "label": "Raised Exceptions", "default": False},
+                {"filter": "uncaught", "label": "Uncaught Exceptions", "default": False},
+                {"filter": "userUnhandled", "label": "User Uncaught Exceptions", "default": False},
+            ],
+        })
+        send({"type": "event", "event": "initialized"})
+    elif cmd == "configurationDone":
+        reply(req)
+        if mode == "pytest_exit":
+            send({"type": "event", "event": "stopped", "body": {"reason": "exception", "threadId": 1, "description": "SystemExit", "text": "SystemExit: 1"}})
+        else:
+            send({"type": "event", "event": "stopped", "body": {"reason": "exception", "threadId": 1, "description": "AssertionError", "text": "assert None == 'test'"}})
+    elif cmd == "stackTrace":
+        if mode == "pytest_exit":
+            reply(req, {"stackFrames": [
+                {"id": 1, "name": "<module>", "line": 9, "column": 1, "source": {"path": "/venv/lib/python3.11/site-packages/pytest/__main__.py"}},
+                {"id": 2, "name": "_run_code", "line": 88, "column": 1, "source": {"path": "/usr/lib/python3.11/runpy.py"}},
+            ]})
+        else:
+            reply(req, {"stackFrames": [
+                {"id": 1, "name": "test_mode", "line": 6, "column": 1, "source": {"path": "/proj/test_mode.py"}},
+            ]})
+    elif cmd == "exceptionInfo":
+        if mode == "pytest_exit":
+            reply(req, {"exceptionId": "SystemExit", "description": "1"})
+        else:
+            reply(req, {"exceptionId": "AssertionError", "description": "assert None == 'test'"})
+    elif cmd == "threads":
+        reply(req, {"threads": [{"id": 1, "name": "MainThread"}]})
+    elif cmd == "continue":
+        reply(req, {"allThreadsContinued": True})
+        send({"type": "event", "event": "terminated"})
+    else:
+        reply(req)
+"#;
+    std::fs::write(&script_path, script).unwrap();
+
+    // 1) Trailing SystemExit in pytest/__main__.py: userUnhandled requested,
+    //    no Stopped event surfaced, continue sent automatically.
+    let mut session = DapSession::launch_with(
+        py,
+        &[
+            script_path.display().to_string(),
+            log.display().to_string(),
+            String::from("pytest_exit"),
+        ],
+        tmp.path(),
+        pytest_debug_launch_request(Path::new("/venv/bin/python"), tmp.path(), "test_mode"),
+        BTreeMap::new(),
+    )
+    .expect("fake pytest dap spawns");
+    let mut seen_events = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        seen_events.extend(session.poll());
+        if requests(&log).iter().any(|q| q["command"] == "continue")
+            && seen_events
+                .iter()
+                .any(|e| matches!(e, DapEvent::Terminated))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        sent_exception_filters(&log),
+        vec![json!(["uncaught", "userUnhandled"])],
+        "pytest debug test must enable userUnhandled"
+    );
+    assert!(
+        requests(&log).iter().any(|q| q["command"] == "continue"),
+        "pytest SystemExit in __main__.py must be auto-continued"
+    );
+    assert!(
+        !seen_events
+            .iter()
+            .any(|e| matches!(e, DapEvent::Stopped { .. })),
+        "pytest SystemExit must not surface a Stopped pause: {seen_events:?}"
+    );
+
+    // 2) Failing user assertion in test_mode.py: surfaces Stopped + ExceptionInfo
+    //    at test_mode.py:6 and does NOT auto-continue.
+    let log2 = tmp.path().join("requests2.jsonl");
+    let mut session2 = DapSession::launch_with(
+        py,
+        &[
+            script_path.display().to_string(),
+            log2.display().to_string(),
+            String::from("user_assert"),
+        ],
+        tmp.path(),
+        pytest_debug_launch_request(Path::new("/venv/bin/python"), tmp.path(), "test_mode"),
+        BTreeMap::new(),
+    )
+    .expect("fake pytest dap spawns");
+    let mut seen2 = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        seen2.extend(session2.poll());
+        if seen2
+            .iter()
+            .any(|e| matches!(e, DapEvent::ExceptionInfo { .. }))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        seen2
+            .iter()
+            .any(|e| matches!(e, DapEvent::Stopped { reason, .. } if reason == "exception")),
+        "user assertion must surface Stopped: {seen2:?}"
+    );
+    assert!(
+        seen2
+            .iter()
+            .any(|e| matches!(e, DapEvent::ExceptionInfo { summary } if summary.contains("AssertionError"))),
+        "user assertion must surface ExceptionInfo: {seen2:?}"
+    );
+    assert_eq!(
+        session2.current_location,
+        Some((PathBuf::from("/proj/test_mode.py"), 6))
+    );
+    assert!(
+        !requests(&log2).iter().any(|q| q["command"] == "continue"),
+        "user assertion must remain paused"
+    );
 }

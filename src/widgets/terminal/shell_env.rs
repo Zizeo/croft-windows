@@ -17,20 +17,41 @@ use super::*;
 /// dotfiles unchanged and emits OSC 133 prompt marks + the OSC 7 cwd
 /// report. Opt out with `CROFT_SHELL_INTEGRATION=0`. Failures are
 /// non-fatal — the shell still spawns, just without marks.
-pub(crate) fn apply_shell_integration_env(
+#[cfg(test)]
+pub(super) fn apply_shell_integration_env(
     cmd: &mut CommandBuilder,
     shell_path: &str,
     config_dir: &std::path::Path,
     args: Vec<String>,
 ) -> Vec<String> {
+    apply_shell_integration_env_with_token(cmd, shell_path, config_dir, args, None).0
+}
+
+pub(super) fn apply_shell_integration_env_with_token(
+    cmd: &mut CommandBuilder,
+    shell_path: &str,
+    config_dir: &std::path::Path,
+    args: Vec<String>,
+    osc_token: Option<&str>,
+) -> (Vec<String>, bool) {
+    cmd.env_remove(crate::shell_integration::OSC133_TOKEN_ENV);
+    cmd.env_remove("CROFT_FISH_BOOTSTRAP");
     if std::env::var("CROFT_SHELL_INTEGRATION").as_deref() == Ok("0") {
-        return args;
+        return (args, false);
     }
+    let set_token = |cmd: &mut CommandBuilder| -> bool {
+        if let Some(tok) = osc_token.filter(|t| !t.is_empty()) {
+            cmd.env(crate::shell_integration::OSC133_TOKEN_ENV, tok);
+            true
+        } else {
+            false
+        }
+    };
     let base = shell_base_normalized(shell_path);
     match base.as_str() {
         "zsh" => {
             let Ok(shim) = crate::shell_integration::ensure_zsh_shim(config_dir) else {
-                return args;
+                return (args, false);
             };
             // An inherited ZDOTDIR pointing at croft's own shim (croft
             // launched from a croft pane) is poisoned — the user's dotfiles
@@ -38,7 +59,7 @@ pub(crate) fn apply_shell_integration_env(
             let inherited = std::env::var_os("ZDOTDIR").map(std::path::PathBuf::from);
             let home = crate::platform::env::home_dir().unwrap_or_default();
             if home.as_os_str().is_empty() {
-                return args;
+                return (args, false);
             }
             let user_zdotdir = crate::shell_integration::resolve_user_zdotdir(
                 inherited.as_deref(),
@@ -47,17 +68,19 @@ pub(crate) fn apply_shell_integration_env(
             );
             cmd.env("CROFT_USER_ZDOTDIR", user_zdotdir);
             cmd.env("ZDOTDIR", &shim);
-            args
+            let armed = set_token(cmd);
+            (args, armed)
         }
         "bash" => {
             let Ok(shim) = crate::shell_integration::ensure_bash_shim(config_dir) else {
-                return args;
+                return (args, false);
             };
             // Preserve a user $ENV (rare for bash) for the shim to restore.
             if let Ok(env) = std::env::var("ENV") {
                 cmd.env("CROFT_BASH_ENV", env);
             }
             cmd.env("CROFT_BASH_INJECT", "1");
+            let armed = set_token(cmd);
             if !bash_env_injection_supported(shell_path) {
                 // No `$ENV` in posix mode (macOS's 3.2), so the shim goes in
                 // as the rcfile, as VS Code does it. A login bash ignores
@@ -66,7 +89,10 @@ pub(crate) fn apply_shell_integration_env(
                 if args.iter().any(|a| a == "-l" || a == "--login") {
                     cmd.env("CROFT_BASH_LOGIN", "1");
                 }
-                return vec!["--rcfile".to_string(), shim.display().to_string()];
+                return (
+                    vec!["--rcfile".to_string(), shim.display().to_string()],
+                    armed,
+                );
             }
             cmd.env("ENV", &shim);
             // Posix mode defaults HISTFILE to ~/.sh_history; pre-seed the
@@ -77,11 +103,14 @@ pub(crate) fn apply_shell_integration_env(
                 cmd.env("HISTFILE", home.join(".bash_history"));
                 cmd.env("CROFT_BASH_UNEXPORT_HISTFILE", "1");
             }
-            std::iter::once("--posix".to_string()).chain(args).collect()
+            (
+                std::iter::once("--posix".to_string()).chain(args).collect(),
+                armed,
+            )
         }
         "fish" => {
             let Ok(dir) = crate::shell_integration::ensure_fish_integration(config_dir) else {
-                return args;
+                return (args, false);
             };
             let inherited = std::env::var("XDG_DATA_DIRS").ok();
             cmd.env(
@@ -89,11 +118,25 @@ pub(crate) fn apply_shell_integration_env(
                 crate::shell_integration::fish_xdg_data_dirs(&dir, inherited.as_deref()),
             );
             cmd.env("CROFT_FISH_XDG_DATA_DIR", &dir);
-            args
+            let armed = set_token(cmd);
+            if armed {
+                // Fish reads user `~/.config/fish/conf.d/*.fish` BEFORE vendor
+                // `conf.d`, so `croft.fish` alone would erase the token too late.
+                // Start with `--no-config` and run our bootstrap first via `-C`
+                // so the token is captured and erased before any user startup
+                // snippet runs, then replay fish's normal startup sequence.
+                cmd.env("CROFT_FISH_BOOTSTRAP", dir.join("bootstrap.fish"));
+                let mut fish_args = args;
+                fish_args.push("--no-config".to_string());
+                fish_args.push("-C".to_string());
+                fish_args.push("source $CROFT_FISH_BOOTSTRAP".to_string());
+                return (fish_args, true);
+            }
+            (args, false)
         }
         "pwsh" | "powershell" => {
             let Ok(shim) = crate::shell_integration::ensure_powershell_shim(config_dir) else {
-                return args;
+                return (args, false);
             };
             if args.iter().any(|a| a.eq_ignore_ascii_case("-noprofile")) {
                 cmd.env("CROFT_PS_NO_PROFILE", "1");
@@ -112,24 +155,35 @@ pub(crate) fn apply_shell_integration_env(
                 "-File".to_string(),
                 shim.display().to_string(),
             ]);
-            out
+            (out, false)
         }
-        _ => args,
+        _ => (args, false),
     }
 }
 
 /// The command for an interactive pane shell: `shell_path` as a login
 /// shell, with croft's shell integration.
+#[cfg(test)]
 pub(super) fn interactive_shell_command(
     shell_path: &str,
     config_dir: &std::path::Path,
 ) -> CommandBuilder {
+    interactive_shell_command_with_token(shell_path, config_dir, None).0
+}
+
+pub(super) fn interactive_shell_command_with_token(
+    shell_path: &str,
+    config_dir: &std::path::Path,
+    osc_token: Option<&str>,
+) -> (CommandBuilder, bool) {
     let (program, args) = interactive_shell_invocation(shell_path);
     let mut cmd = CommandBuilder::new(&program);
-    for a in apply_shell_integration_env(&mut cmd, shell_path, config_dir, args) {
+    let (final_args, armed) =
+        apply_shell_integration_env_with_token(&mut cmd, shell_path, config_dir, args, osc_token);
+    for a in final_args {
         cmd.arg(a);
     }
-    cmd
+    (cmd, armed)
 }
 
 /// Whether this bash reads `$ENV` in posix mode, i.e. the injection works

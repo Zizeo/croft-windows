@@ -231,13 +231,45 @@ impl EditorTabs {
         report
     }
 
+    /// Reload clean open tabs whose path is in `paths` after an in-app disk
+    /// rewrite (such as Search Replace All, #1052). Updating the tab and its
+    /// disk stamp immediately keeps the next file-watcher sweep from reporting
+    /// croft's own write as an external change and overwriting the Replace All
+    /// summary.
+    pub fn reload_paths_after_internal_write(
+        &mut self,
+        paths: &std::collections::HashSet<&Path>,
+        skip: &dyn Fn(&Path) -> bool,
+    ) -> Vec<PathBuf> {
+        let mut reloaded = Vec::new();
+        for ed in &mut self.editors {
+            if ed.dirty || ed.diff.is_some() {
+                continue;
+            }
+            let Some(path) = ed.path.clone() else {
+                continue;
+            };
+            if !paths.contains(path.as_path()) || skip(&path) {
+                continue;
+            }
+            if ed.reload_from_disk().is_ok() {
+                ed.disk_report = None;
+                reloaded.push(path);
+            }
+        }
+        reloaded
+    }
+
     /// The PDF rebuilds that landed since the last ask (#2827), as the
     /// sweep would have reported them had they rendered there.
     pub fn take_landed_reloads(&mut self) -> ExternalReloadReport {
         let mut report = ExternalReloadReport::default();
         for ed in &mut self.editors {
-            let (Some(outcome), Some(path)) = (ed.pdf_jobs.reload_outcome.take(), ed.path.clone())
-            else {
+            // The path is copied only for a tab with an outcome to report.
+            let Some(outcome) = ed.pdf_jobs.reload_outcome.take() else {
+                continue;
+            };
+            let Some(path) = ed.path.clone() else {
                 continue;
             };
             match outcome {
@@ -396,6 +428,14 @@ impl EditorTabs {
             ed.focused = i == self.active;
         }
         true
+    }
+
+    /// Put `e` in tab `idx`, in place of the editor it held: a diff, a git
+    /// view or a text buffer shown over a file's own tab. The file's
+    /// bookmarks go to the App as a closing tab's do.
+    fn replace_tab(&mut self, idx: usize, e: Editor) {
+        let old = std::mem::replace(&mut self.editors[idx], e);
+        self.release_bookmarks(&old);
     }
 
     /// Keep a closing tab's bookmarks for the App, which holds a file's
@@ -688,6 +728,12 @@ impl EditorTabs {
         };
         let mut then = seqs.iter().filter(|(q, _)| q == p).peekable();
         then.peek().is_some() && !then.any(|(_, seq)| *seq == e.edit_seq)
+    }
+
+    /// First regular source tab matching `target` (direct or canonical path),
+    /// excluding diffs and symbol-slice tabs (#1031).
+    pub fn find_source_tab(&self, target: &Path) -> Option<usize> {
+        self.find_tab_matching(target, |e| e.diff.is_none() && e.symbol_view.is_none())
     }
 
     pub(super) fn find_tab_matching(
@@ -1072,7 +1118,7 @@ impl EditorTabs {
         // Reuse the blank-initial slot if the editor pane was empty;
         // otherwise insert a new tab next to the active one.
         if self.is_blank_initial() {
-            self.editors[self.active] = e;
+            self.replace_tab(self.active, e);
             return Ok(());
         }
         let pos = self.active + 1;
@@ -1170,7 +1216,7 @@ impl EditorTabs {
         e.path = Some(right.to_path_buf());
         e.diff = Some(data);
         if self.is_blank_initial() {
-            self.editors[self.active] = e;
+            self.replace_tab(self.active, e);
             return Ok(());
         }
         // If a tab is already showing this path (as a plain file or a
@@ -1184,7 +1230,7 @@ impl EditorTabs {
             .or_else(|| self.find_tab_with_path(right))
             && !self.editors[idx].dirty
         {
-            self.editors[idx] = e;
+            self.replace_tab(idx, e);
             self.select(idx);
             return Ok(());
         }
@@ -1211,7 +1257,7 @@ impl EditorTabs {
         e.path = Some(path.to_path_buf());
         e.diff = Some(data);
         if self.is_blank_initial() {
-            self.editors[self.active] = e;
+            self.replace_tab(self.active, e);
             return Ok(());
         }
         // Same dirty guard as `open_head_diff_with_text`: a deleted-on-disk
@@ -1219,7 +1265,7 @@ impl EditorTabs {
         if let Some(idx) = self.find_tab_with_path(path)
             && !self.editors[idx].dirty
         {
-            self.editors[idx] = e;
+            self.replace_tab(idx, e);
             self.select(idx);
             return Ok(());
         }
@@ -1249,11 +1295,11 @@ impl EditorTabs {
         e.path = Some(label.to_path_buf());
         e.diff = Some(data);
         if self.is_blank_initial() {
-            self.editors[self.active] = e;
+            self.replace_tab(self.active, e);
             return Ok(());
         }
         if let Some(idx) = self.find_tab_with_path(label) {
-            self.editors[idx] = e;
+            self.replace_tab(idx, e);
             self.select(idx);
             return Ok(());
         }
@@ -1279,7 +1325,7 @@ impl EditorTabs {
         e.path = Some(label);
         e.fleet = Some(view);
         if self.is_blank_initial() {
-            self.editors[self.active] = e;
+            self.replace_tab(self.active, e);
             return;
         }
         let pos = self.active + 1;
@@ -1303,7 +1349,7 @@ impl EditorTabs {
         e.path = Some(label);
         e.pr_review = Some(view);
         if self.is_blank_initial() {
-            self.editors[self.active] = e;
+            self.replace_tab(self.active, e);
             return;
         }
         let pos = self.active + 1;
@@ -1327,11 +1373,11 @@ impl EditorTabs {
             e.lines.push(String::new());
         }
         if self.is_blank_initial() {
-            self.editors[self.active] = e;
+            self.replace_tab(self.active, e);
             return Ok(());
         }
         if let Some(idx) = self.find_tab_with_path(label) {
-            self.editors[idx] = e;
+            self.replace_tab(idx, e);
             self.select(idx);
             return Ok(());
         }
@@ -2069,22 +2115,27 @@ impl EditorTabs {
 /// `main.rs — beta`; deeper only when the parents collide too), and
 /// unique titles stay bare. Diff/preview tabs keep their own labels.
 pub(crate) fn disambiguated_tab_labels(editors: &[Editor]) -> Vec<String> {
-    let base: Vec<String> = editors.iter().map(tab_label).collect();
+    // Read through each tab's `TabTitle` only, so the titles are a function
+    // of those inputs and a caller may keep them while the inputs stay. Made
+    // where it is read: it borrows, so it costs nothing to make again.
+    let title = |i: usize| TabTitle::of(&editors[i]);
+    let base: Vec<String> = (0..editors.len()).map(|i| title(i).label()).collect();
     let mut out = base.clone();
     // Group by FILE NAME, not the rendered label: decorations (the dirty
     // dot) are part of the base string, and keying on it let a dirty tab
     // escape its collision group.
     let mut groups: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
-    for (i, e) in editors.iter().enumerate() {
+    for i in 0..editors.len() {
+        let t = title(i);
         // A symbol tab's label already differs from its file's tab, and the
         // two share a path, so no parent suffix could tell them apart.
         // A proposal merge's scratch copy is labelled as one, and its
         // parent is a cache token that would only add noise (#1353).
-        if e.diff.is_none()
-            && e.symbol_view.is_none()
-            && !e.merge.as_ref().is_some_and(|m| m.proposal_from.is_some())
-            && let Some(name) = e.path.as_deref().and_then(|p| p.file_name())
+        if t.diff.is_none()
+            && t.symbol.is_none()
+            && t.merge != Some(true)
+            && let Some(name) = t.path.and_then(|p| p.file_name())
         {
             groups
                 .entry(name.to_string_lossy().into_owned())
@@ -2103,7 +2154,7 @@ pub(crate) fn disambiguated_tab_labels(editors: &[Editor]) -> Vec<String> {
         // review).
         let max_depth = idxs
             .iter()
-            .filter_map(|&i| editors[i].path.as_deref())
+            .filter_map(|&i| title(i).path)
             .filter_map(|p| p.parent())
             .map(|p| p.components().count())
             .max()
@@ -2112,15 +2163,7 @@ pub(crate) fn disambiguated_tab_labels(editors: &[Editor]) -> Vec<String> {
         for depth in 1..=max_depth {
             let sufs: Vec<String> = idxs
                 .iter()
-                .map(|&i| {
-                    dir_suffix(
-                        editors[i]
-                            .path
-                            .as_deref()
-                            .unwrap_or(std::path::Path::new("")),
-                        depth,
-                    )
-                })
+                .map(|&i| dir_suffix(title(i).path.unwrap_or(std::path::Path::new("")), depth))
                 .collect();
             let mut seen = std::collections::HashSet::new();
             let all_unique = sufs.iter().all(|s| seen.insert(s.clone()));
@@ -2159,65 +2202,148 @@ pub(super) fn gone_from_disk(path: &Path) -> bool {
 }
 
 pub(super) fn tab_label(e: &Editor) -> String {
-    if let Some(diff) = e.diff.as_ref() {
-        let l = diff
-            .left_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| diff.left_path.to_string_lossy().into_owned());
-        // Synthetic single-sided diffs (deletion view, raw `git diff`
-        // text view) leave `right_path` empty / `/dev/null` so the tab
-        // label collapses to just the left label instead of trailing a
-        // misleading "↔ null".
-        let r_is_real = diff.right_path != std::path::Path::new("/dev/null")
-            && !diff.right_path.as_os_str().is_empty();
-        if r_is_real {
-            let r = diff
-                .right_path
+    TabTitle::of(e).label()
+}
+
+/// What a tab's title is made of (#2062): [`TabTitle::label`] and the
+/// disambiguation in [`disambiguated_tab_labels`] read nothing else, so two
+/// lists of tabs whose titles are made of the same things show the same
+/// titles. Borrowed from the tab, so looking costs nothing; a caller that
+/// keeps titles it built keeps a [`TabTitleInputs`] beside them and builds
+/// again only when the two differ.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabTitle<'a> {
+    pub path: Option<&'a Path>,
+    pub untitled: Option<usize>,
+    /// The two sides of a diff tab.
+    pub diff: Option<(&'a Path, &'a Path)>,
+    /// A merge editor: `Some(true)` for a proposal's scratch copy.
+    pub merge: Option<bool>,
+    /// A symbol tab's symbol (#369).
+    pub symbol: Option<&'a str>,
+    pub write_protected: bool,
+    pub deleted: bool,
+    pub dirty: bool,
+}
+
+impl<'a> TabTitle<'a> {
+    pub fn of(e: &'a Editor) -> Self {
+        Self {
+            path: e.path.as_deref(),
+            untitled: e.untitled,
+            diff: e
+                .diff
+                .as_ref()
+                .map(|d| (d.left_path.as_path(), d.right_path.as_path())),
+            merge: e.merge.as_ref().map(|m| m.proposal_from.is_some()),
+            symbol: e.symbol_view.as_ref().map(|v| v.name.as_str()),
+            write_protected: e.write_protected,
+            deleted: e.deleted_on_disk(),
+            dirty: e.dirty,
+        }
+    }
+
+    /// The tab's own title, before any parent folder tells it apart from a
+    /// tab of a same-named file.
+    pub fn label(&self) -> String {
+        if let Some((left, right)) = self.diff {
+            let l = left
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| diff.right_path.to_string_lossy().into_owned());
-            return format!("{l} \u{2194} {r}");
+                .unwrap_or_else(|| left.to_string_lossy().into_owned());
+            // Synthetic single-sided diffs (deletion view, raw `git diff`
+            // text view) leave `right_path` empty / `/dev/null` so the tab
+            // label collapses to just the left label instead of trailing a
+            // misleading "↔ null".
+            let r_is_real =
+                right != std::path::Path::new("/dev/null") && !right.as_os_str().is_empty();
+            if r_is_real {
+                let r = right
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| right.to_string_lossy().into_owned());
+                return format!("{l} \u{2194} {r}");
+            }
+            return l;
         }
-        return l;
+        let name = match self.path {
+            Some(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| String::from("untitled")),
+            None => match self.untitled {
+                Some(n) => format!("Untitled-{n}"),
+                None => String::from("untitled"),
+            },
+        };
+        // The merge editor is text underneath (dirty dot still applies), but
+        // the tab says which flavour of the file it is showing.
+        let name = match (self.merge, self.symbol) {
+            (Some(true), _) => format!("{name} (proposal merge)"),
+            (Some(false), _) => format!("{name} (merge)"),
+            // A symbol tab (#369) leads with its symbol; the file says where.
+            (None, Some(symbol)) => format!("{symbol} \u{b7} {name}"),
+            (None, None) => name,
+        };
+        // The lock VS Code shows on a file the user can't write (#1379).
+        let name = if self.write_protected {
+            format!("{name} \u{f023}")
+        } else {
+            name
+        };
+        // VS Code's mark on a tab whose file is gone from disk (#900).
+        let name = if self.deleted {
+            format!("{name} (deleted)")
+        } else {
+            name
+        };
+        if self.dirty {
+            format!("\u{25cf} {name}")
+        } else {
+            name
+        }
     }
-    let name = match &e.path {
-        Some(p) => p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| String::from("untitled")),
-        None => match e.untitled {
-            Some(n) => format!("Untitled-{n}"),
-            None => String::from("untitled"),
-        },
-    };
-    // The merge editor is text underneath (dirty dot still applies), but
-    // the tab says which flavour of the file it is showing.
-    let name = if e.merge.as_ref().is_some_and(|m| m.proposal_from.is_some()) {
-        format!("{name} (proposal merge)")
-    } else if e.merge.is_some() {
-        format!("{name} (merge)")
-    } else if let Some(view) = e.symbol_view.as_ref() {
-        // A symbol tab (#369) leads with its symbol; the file says where.
-        format!("{} \u{b7} {name}", view.name)
-    } else {
-        name
-    };
-    // The lock VS Code shows on a file the user can't write (#1379).
-    let name = if e.write_protected {
-        format!("{name} \u{f023}")
-    } else {
-        name
-    };
-    // VS Code's mark on a tab whose file is gone from disk (#900).
-    let name = if e.deleted_on_disk() {
-        format!("{name} (deleted)")
-    } else {
-        name
-    };
-    if e.dirty {
-        format!("\u{25cf} {name}")
-    } else {
-        name
+}
+
+/// The owned copy of a tab's [`TabTitle`], kept beside titles built from it
+/// and compared with the live tab, field by field, to tell whether they are
+/// still current.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabTitleInputs {
+    path: Option<PathBuf>,
+    untitled: Option<usize>,
+    diff: Option<(PathBuf, PathBuf)>,
+    merge: Option<bool>,
+    symbol: Option<String>,
+    write_protected: bool,
+    deleted: bool,
+    dirty: bool,
+}
+
+impl From<TabTitle<'_>> for TabTitleInputs {
+    fn from(t: TabTitle<'_>) -> Self {
+        Self {
+            path: t.path.map(Path::to_path_buf),
+            untitled: t.untitled,
+            diff: t.diff.map(|(l, r)| (l.to_path_buf(), r.to_path_buf())),
+            merge: t.merge,
+            symbol: t.symbol.map(str::to_string),
+            write_protected: t.write_protected,
+            deleted: t.deleted,
+            dirty: t.dirty,
+        }
+    }
+}
+
+impl PartialEq<TabTitle<'_>> for TabTitleInputs {
+    fn eq(&self, t: &TabTitle<'_>) -> bool {
+        self.path.as_deref() == t.path
+            && self.untitled == t.untitled
+            && self.diff.as_ref().map(|(l, r)| (l.as_path(), r.as_path())) == t.diff
+            && self.merge == t.merge
+            && self.symbol.as_deref() == t.symbol
+            && self.write_protected == t.write_protected
+            && self.deleted == t.deleted
+            && self.dirty == t.dirty
     }
 }

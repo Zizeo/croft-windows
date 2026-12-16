@@ -456,9 +456,21 @@ mod tests {
     fn the_sample_build_fails_and_the_tour_can_find_the_line() {
         // The tour's run step is `python3 -m py_compile app.py`; it has to
         // fail, and its output has to lead `first_error_ref` to app.py.
+        #[cfg(unix)]
+        let python = "python3";
+        #[cfg(windows)]
+        let Some(python) = ["python3", "python"].into_iter().find(|p| {
+            std::process::Command::new(p)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }) else {
+            eprintln!("SKIPPED: no python on PATH");
+            return;
+        };
         let parent = tempfile::tempdir().unwrap();
         let dir = create_scratch(parent.path()).unwrap();
-        let out = std::process::Command::new("python3")
+        let out = std::process::Command::new(python)
             .args(["-m", "py_compile", "app.py"])
             .current_dir(&dir)
             .output()

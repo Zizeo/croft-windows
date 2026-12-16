@@ -128,6 +128,7 @@ pub(super) fn handle_forward_request(
     request_id: &str,
     port: &str,
     open: bool,
+    remote_ipv6: bool,
 ) {
     let Some(remote_port) = port.parse::<u16>().ok().filter(|p| *p >= 1) else {
         write_relay_err(
@@ -149,7 +150,8 @@ pub(super) fn handle_forward_request(
         return;
     }
     let local_port = pick_local_port(remote_port);
-    let spec = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
+    let remote_host = if remote_ipv6 { "[::1]" } else { "127.0.0.1" };
+    let spec = format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}");
     #[cfg(unix)]
     let forwarded = Ssh::control(socket, "forward")
         .arg("-L")
@@ -220,15 +222,23 @@ pub(super) fn handle_forward_request(
     );
 }
 
-/// Tear down a forward added by [`handle_forward_request`]. Best-effort and
-/// silent: only digits reach the `-L` spec, and a stale cancel is harmless.
-pub(super) fn handle_unforward_request(host: &str, socket: &Path, local: &str, remote: &str) {
+/// Tear down a forward added by [`handle_forward_request`] via `ssh -O cancel`
+/// against the live master. Best-effort and silent: only digits reach the `-L`
+/// spec, and a stale cancel (the forward already gone) is harmless.
+pub(super) fn handle_unforward_request(
+    host: &str,
+    socket: &Path,
+    local: &str,
+    remote: &str,
+    remote_ipv6: bool,
+) {
     let (Ok(local), Ok(remote)) = (local.parse::<u16>(), remote.parse::<u16>()) else {
         return;
     };
     #[cfg(unix)]
     {
-        let spec = format!("127.0.0.1:{local}:127.0.0.1:{remote}");
+        let remote_host = if remote_ipv6 { "[::1]" } else { "127.0.0.1" };
+        let spec = format!("127.0.0.1:{local}:{remote_host}:{remote}");
         let _ = Ssh::control(socket, "cancel")
             .arg("-L")
             .arg(&spec)
@@ -239,7 +249,7 @@ pub(super) fn handle_unforward_request(host: &str, socket: &Path, local: &str, r
     }
     #[cfg(not(unix))]
     {
-        let _ = (host, socket);
+        let _ = (host, socket, remote_ipv6);
         if let Ok(mut map) = WINDOWS_FORWARDS.lock()
             && let Some(mut managed) = map.remove(&(local, remote))
         {

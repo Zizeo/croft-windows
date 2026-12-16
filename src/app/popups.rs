@@ -36,6 +36,7 @@ pub(super) enum Popup {
     BroadcastConfirm,
     TerminalPasteConfirm,
     RunBlockConfirm,
+    RerunCommandConfirm,
     UnsavedConfirm,
     LossySaveConfirm,
     FileFinder,
@@ -55,12 +56,14 @@ pub(super) enum Popup {
     Approval,
     /// The unsupported-terminal warning at startup.
     TerminalWarning,
+    /// A long message, an error above all, shown whole.
+    MessageCard,
 }
 
 impl Popup {
     /// Every pop-up, in the order the frame paints them. Nothing reads the
     /// order yet.
-    pub(super) const ALL: [Popup; 28] = [
+    pub(super) const ALL: [Popup; 30] = [
         Popup::Prompt,
         Popup::LocalOpenConfirm,
         Popup::DiscardConfirm,
@@ -72,6 +75,7 @@ impl Popup {
         Popup::BroadcastConfirm,
         Popup::TerminalPasteConfirm,
         Popup::RunBlockConfirm,
+        Popup::RerunCommandConfirm,
         Popup::UnsavedConfirm,
         Popup::LossySaveConfirm,
         Popup::FileFinder,
@@ -89,6 +93,7 @@ impl Popup {
         Popup::ConnectDialog,
         Popup::Approval,
         Popup::TerminalWarning,
+        Popup::MessageCard,
     ];
 
     /// Whether this pop-up is open: the state its painter draws from.
@@ -105,6 +110,7 @@ impl Popup {
             Popup::BroadcastConfirm => app.pending_broadcast_enable,
             Popup::TerminalPasteConfirm => app.pending_terminal_paste.is_some(),
             Popup::RunBlockConfirm => app.pending_run_block.is_some(),
+            Popup::RerunCommandConfirm => app.pending_rerun_command.is_some(),
             Popup::UnsavedConfirm => app.pending_unsaved.is_some(),
             Popup::LossySaveConfirm => app.pending_lossy_save.is_some(),
             Popup::FileFinder => app.file_finder.is_some(),
@@ -122,6 +128,7 @@ impl Popup {
             Popup::ConnectDialog => app.connect_dialog.is_some(),
             Popup::Approval => app.approval_ui.is_some(),
             Popup::TerminalWarning => app.pending_terminal_warning,
+            Popup::MessageCard => app.message_card.is_some(),
         }
     }
 
@@ -157,11 +164,13 @@ impl Popup {
             | Popup::BroadcastConfirm
             | Popup::TerminalPasteConfirm
             | Popup::RunBlockConfirm
+            | Popup::RerunCommandConfirm
             | Popup::UnsavedConfirm
             | Popup::LossySaveConfirm
             | Popup::SettingsEditor
             | Popup::Approval
-            | Popup::TerminalWarning => false,
+            | Popup::TerminalWarning
+            | Popup::MessageCard => false,
         }
     }
 }
@@ -226,7 +235,7 @@ impl App {
             let r = Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h);
             spots.push((PictureSpot::Markdown, r));
         }
-        spots.push((PictureSpot::Minimap, self.minimap_img_rect));
+        spots.push((PictureSpot::Minimap, self.minimap.img_rect));
         if let Some(l) = o.welcome.layout() {
             let r = Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h);
             spots.push((PictureSpot::Welcome, r));
@@ -285,6 +294,11 @@ pub(super) enum PictureSpot {
 pub(super) struct PictureCover {
     before: Vec<(PictureSpot, Rect, u64)>,
     covered: Vec<PictureSpot>,
+    /// Spots covered on the last image-clear check (#2419), preserved across
+    /// `start_frame` so covering or uncovering a picture with a non-modal
+    /// overlay triggers one Kitty eviction / re-emit cycle without flickering
+    /// on steady-state frames.
+    last_covered: Vec<PictureSpot>,
 }
 
 impl PictureCover {
@@ -293,6 +307,21 @@ impl PictureCover {
     pub(super) fn start_frame(&mut self) {
         self.before.clear();
         self.covered.clear();
+    }
+
+    /// Whether the set of covered picture spots changed since the last check
+    /// (#2419). While a modal popup already holds every picture back
+    /// (`suppressed`), treat the non-modal cover set as empty so opening a
+    /// modal does not trigger a redundant post-draw redraw after its pre-draw
+    /// eviction.
+    pub(super) fn take_cover_changed(&mut self, suppressed: bool) -> bool {
+        let effective: &[PictureSpot] = if suppressed { &[] } else { &self.covered };
+        if self.last_covered.as_slice() == effective {
+            return false;
+        }
+        self.last_covered.clear();
+        self.last_covered.extend_from_slice(effective);
+        true
     }
 
     fn note_before(&mut self, buf: &Buffer, spots: Vec<(PictureSpot, Rect)>) {

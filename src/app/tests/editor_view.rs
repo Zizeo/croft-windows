@@ -208,6 +208,54 @@ fn a_line_number_press_selects_the_line_and_a_drag_selects_lines() {
     }
 }
 
+#[test]
+fn dragging_line_numbers_into_the_explorer_does_not_change_the_tree_selection() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("a.txt");
+    std::fs::write(&f, "l1\nl2\nl3\nl4\n").unwrap();
+    std::fs::write(tmp.path().join("b.txt"), "b").unwrap();
+    std::fs::write(tmp.path().join("c.txt"), "c").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    draw(&mut app, 120, 40);
+
+    app.tree.select(0);
+    let number = app.editor.last_inner.x + 2;
+    let y = app.editor.last_inner.y;
+    let tree_col = app.tree.last_inner.x + 2;
+    let tree_row = app.tree.last_inner.y + 2;
+    assert!(
+        app.tree.node_at_y(tree_row).is_some_and(|i| i != 0),
+        "precondition: target tree row must name a different node than index 0"
+    );
+
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        number,
+        y + 1,
+    ));
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        tree_col,
+        tree_row,
+    ));
+    assert_eq!(
+        app.tree.selected, 0,
+        "an editor line-number drag crossing into Explorer must not move the tree selection"
+    );
+    app.handle_mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        tree_col,
+        tree_row,
+    ));
+    assert_eq!(
+        app.editor.selection.map(|s| s.normalised()),
+        Some(((1, 0), (2, 0)))
+    );
+    assert!(app.gesture.is_none());
+}
+
 /// #1570 negative: only the number's own columns select a line. A press on
 /// the blank chevron cell of a line with no fold, on the spacer before the
 /// change bar, or in a gutter with line numbers off still puts the caret at
@@ -828,6 +876,53 @@ fn provenance_comes_back_after_every_same_path_swap() {
     assert_eq!(
         app.editor.provenance, seats,
         "and after a reopen of the same path"
+    );
+}
+
+/// A tab's history is looked at once per buffer generation (#2925): a file
+/// with no history was looked up on disk on every pass of the loop, 125
+/// times a second for every such tab. When croft finishes recording a
+/// snapshot of the file, its tabs look again and pick up who typed it.
+#[test]
+fn a_tab_with_no_history_is_looked_up_once_until_croft_records_one() {
+    use crate::provenance::Seat;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("note.txt");
+    std::fs::write(&f, "one\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.open(&f).unwrap();
+    app.sync_provenance();
+    assert_eq!(
+        app.editor.provenance_synced_seq,
+        Some(app.editor.edit_seq),
+        "a file with no history is looked at once, not on every pass"
+    );
+    // A snapshot and its record land, as a save's worker writes them...
+    let mut seats = crate::provenance::Provenance::new();
+    seats.record(0..1, Seat::Navigator);
+    crate::history::record_with_seats_in(
+        hist.path(),
+        &f,
+        &std::fs::read(&f).unwrap(),
+        1_000,
+        &seats,
+    )
+    .unwrap();
+    app.sync_provenance();
+    assert_eq!(
+        app.editor.provenance.attributed(),
+        0,
+        "the next pass does not look again"
+    );
+    // ...and the worker says it is done.
+    app.history_done_tx.send(f.clone()).unwrap();
+    app.sync_explorer_panels();
+    app.sync_provenance();
+    assert_eq!(
+        app.editor.provenance, seats,
+        "a snapshot croft records is looked at"
     );
 }
 
@@ -2040,7 +2135,7 @@ fn minimap_rebakes_for_typing_at_most_every_few_hundred_ms() {
         "a keystroke right after a bake waits"
     );
     assert!(!app.tick_minimap(), "not due yet");
-    app.minimap_baked_at = Some(std::time::Instant::now() - super::MINIMAP_EDIT_REBAKE);
+    app.minimap.baked_at = Some(std::time::Instant::now() - super::MINIMAP_EDIT_REBAKE);
     assert!(app.tick_minimap(), "the wait is over: redraw");
     assert!(
         !app.tick_minimap(),
@@ -2133,7 +2228,7 @@ fn a_syntax_pass_that_outlives_the_keystroke_lands_on_a_later_tick() {
         "the focused tab"
     );
 
-    app.minimap_baked_at = Some(std::time::Instant::now() - super::MINIMAP_EDIT_REBAKE);
+    app.minimap.baked_at = Some(std::time::Instant::now() - super::MINIMAP_EDIT_REBAKE);
     app.update_minimap_overlay(strip);
     assert_ne!(
         app.minimap_image_payload().map(|(o, _)| o.to_string()),
@@ -2263,7 +2358,7 @@ fn the_minimap_draws_as_braille_without_inline_images() {
     let (_tmp, mut app) = text_minimap_app();
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.minimap_img_rect;
+    let strip = app.minimap.img_rect;
     assert_eq!(strip.width, 6, "the strip is carved: {strip:?}");
     assert!(
         braille_in(&term, strip) > 0,
@@ -2287,7 +2382,7 @@ fn a_loch_tab_strip_and_header_seam_run_through_the_minimap_column() {
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     let t = crate::theme::tones(app.theme).expect("Loch is the default");
-    let strip = app.minimap_img_rect;
+    let strip = app.minimap.img_rect;
     let top = app.editor.last_full_area.y;
     let seam_y = app.editor.last_body.y;
     let buf = term.backend().buffer();
@@ -2366,7 +2461,7 @@ fn loch_layout_icons_rest_muted_and_lift_on_a_chip() {
 fn a_click_on_the_text_minimap_jumps_to_that_part_of_the_file() {
     let (_tmp, mut app) = text_minimap_app();
     draw(&mut app, 160, 40);
-    let strip = app.minimap_img_rect;
+    let strip = app.minimap.img_rect;
     assert!(strip.height > 0);
     assert_eq!(app.editor.scroll, 0);
     // 300 lines at one dot row each fill 75 cell rows; the strip is shorter,
@@ -2386,7 +2481,7 @@ fn the_minimap_stays_on_the_active_group_in_a_split() {
     assert!(app.editor_layout.is_split());
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let strip = app.minimap_img_rect;
+    let strip = app.minimap.img_rect;
     let active = app.editor.last_full_area;
     assert_eq!(strip.width, 6, "a split keeps the minimap: {strip:?}");
     assert!(braille_in(&term, strip) > 0, "{}", screen_text(&term));
@@ -2403,7 +2498,7 @@ fn the_minimap_off_draws_no_strip() {
     assert_eq!(app.status, "Minimap off");
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    assert_eq!(app.minimap_img_rect, Rect::default());
+    assert_eq!(app.minimap.img_rect, Rect::default());
     let screen = screen_text(&term);
     assert!(
         !screen.chars().any(|c| is_braille(&c.to_string())),

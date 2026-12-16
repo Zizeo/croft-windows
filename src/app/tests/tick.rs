@@ -19,6 +19,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.update_spinner_phase",
     "app.mcp_spinner_phase",
     "app.problems_fix_spinner_phase",
+    "app.live_clock_phase",
     "app.drain_ext_index_refresh",
     "app.drain_codeql_run",
     "app.drain_codeql_ast",
@@ -189,7 +190,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.poll_zoxide_install",
     "crate::lsp::install::take_status",
     "crate::lsp::install::take_just_installed",
-    "app.lsp_last_seen.retain",
+    "app.lsp.last_seen.retain",
 ];
 
 /// The `app.` and `crate::` calls the background pass makes, in the order it
@@ -296,6 +297,219 @@ fn an_idle_background_pass_asks_for_no_redraw() {
     }
 }
 
+/// A pass that restores who typed each line of an open file asks for a
+/// redraw (#2925 review). A save's record is read a pass after its worker
+/// says it is done; when the file shows in a split beside the one being
+/// worked in, nothing else on that pass draws, and a restore that did not
+/// say so left the split's marks off screen until something else drew.
+#[test]
+fn a_pass_that_restores_who_typed_each_line_asks_for_a_redraw() {
+    use crate::provenance::Seat;
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("note.txt");
+    let other = tmp.path().join("other.txt");
+    std::fs::write(&f, "one\n").unwrap();
+    std::fs::write(&other, "two\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.open(&f).unwrap();
+    // note.txt in a split, and the group being worked in on another file.
+    app.split_editor();
+    app.editor.open_pinned(&other).unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(other.as_path()));
+    let_startup_land(&mut app);
+    // A save's worker records the snapshot and who typed it, then says so.
+    let mut seats = crate::provenance::Provenance::new();
+    seats.record(0..1, Seat::Navigator);
+    crate::history::record_with_seats_in(
+        hist.path(),
+        &f,
+        &std::fs::read(&f).unwrap(),
+        1_000,
+        &seats,
+    )
+    .unwrap();
+    app.history_done_tx.send(f.clone()).unwrap();
+    let split_has_marks = |app: &App| {
+        app.editor_layout.inactive_groups().any(|g| {
+            g.editors
+                .iter()
+                .any(|ed| ed.path.as_deref() == Some(f.as_path()) && ed.provenance == seats)
+        })
+    };
+    let restoring_pass = (1..=3).find_map(|_| {
+        let changed = tick_background(&mut app).changed;
+        split_has_marks(&app).then_some(changed)
+    });
+    assert_eq!(
+        restoring_pass,
+        Some(true),
+        "the pass that restored the split's marks asks for a redraw"
+    );
+}
+
+/// The allocations croft may make, at most, in an idle background pass and
+/// in one frame (#2062): the counts of today's code, which can only go down.
+/// A change that makes croft allocate less fails
+/// `the_idle_loop_and_a_frame_keep_to_their_allocation_budgets` until its
+/// number here is lowered to match; raising one is a review decision, made
+/// here with the reason.
+#[cfg(unix)]
+mod budget {
+    /// An idle pass with no file open: nothing. Each step finds it has no
+    /// work by comparing in place, so any allocation here is new work done
+    /// for nothing on every pass.
+    pub(super) const IDLE_PASS: u64 = 0;
+    /// An idle pass with a 2,000-line file open: nothing, likewise.
+    pub(super) const IDLE_PASS_WITH_FILE: u64 = 0;
+    /// A redraw of the welcome page, with two release notes.
+    pub(super) const FRAME_WELCOME: u64 = 13;
+    /// A redraw with a 2,000-line file open.
+    pub(super) const FRAME_WITH_FILE: u64 = 45;
+}
+
+/// Hold a measured count to its budget: over it fails, and so does a count
+/// well under it, which asks for the lower budget, so a budget only goes
+/// down. "Well under" leaves room for the odd allocation one run makes and
+/// another does not (2%, at least 2).
+#[cfg(unix)]
+fn within_budget(what: &str, made: u64, budget: u64) -> Option<String> {
+    let slack = (budget / 50).max(2);
+    if made > budget {
+        Some(format!(
+            "{what} made {made} allocations, over its budget of {budget}: find the new allocation, \
+             or raise the budget in `budget` with the reason"
+        ))
+    } else if made + slack < budget {
+        Some(format!(
+            "{what} made {made} allocations, under its budget of {budget}: lower the budget in `budget` to {made}"
+        ))
+    } else {
+        None
+    }
+}
+
+/// The fewest allocations any of `runs` calls of `f` made: an idle pass now
+/// and then collects a timer's or a background job's result, which is not
+/// what the budget holds.
+#[cfg(unix)]
+fn fewest_allocations(runs: usize, mut f: impl FnMut()) -> u64 {
+    (0..runs)
+        .map(|_| crate::alloc_count::allocations_in(&mut f).1)
+        .min()
+        .unwrap_or(0)
+}
+
+/// The most allocations any of `runs` calls of `f` made. Frames are held by
+/// their worst: each one redraws the same screen, so a frame that allocates
+/// where another did not (every other frame, or a cache refilled now and
+/// then) is what the budget is there to catch.
+#[cfg(unix)]
+fn most_allocations(runs: usize, mut f: impl FnMut()) -> u64 {
+    (0..runs)
+        .map(|_| crate::alloc_count::allocations_in(&mut f).1)
+        .max()
+        .unwrap_or(0)
+}
+
+/// An idle croft allocates on every pass of its loop, 125 a second, and on
+/// every frame; nothing measured it, so any change could add to it unseen
+/// (#2062). Each count is held to its budget in `budget`.
+#[cfg(unix)]
+#[test]
+fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("budget.rs");
+    let text: String = (0..2000)
+        .map(|i| format!("fn f{i}(x: u32) -> u32 {{ x + {i} }} // line {i}\n"))
+        .collect();
+    std::fs::write(&file, text).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // The welcome page shows the release notes built into the binary, which
+    // every change adds to; fixed ones keep its count to the page's own.
+    app.welcome.set_test_notes(vec![
+        crate::release_notes::ReleaseNote {
+            kind: crate::release_notes::NoteKind::Feature,
+            summary: "Allocation budgets hold **every frame** to a count",
+        },
+        crate::release_notes::ReleaseNote {
+            kind: crate::release_notes::NoteKind::Fix,
+            summary: "An idle pass makes `no` allocations",
+        },
+    ]);
+    let_startup_land(&mut app);
+    // The panel's pane runs the machine's own shell, whose name, prompt and
+    // timing differ from machine to machine: a pane that runs a silent
+    // program in its place keeps the count the same everywhere.
+    app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sh",
+        &[String::from("-c"), String::from("sleep 600")],
+        tmp.path(),
+    )
+    .unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
+    let mut over = Vec::new();
+
+    let pass = fewest_allocations(30, || {
+        tick_background(&mut app);
+    });
+    over.extend(within_budget("an idle pass", pass, budget::IDLE_PASS));
+    // Frames are drawn the way the main loop draws them: the screen, then
+    // the fit to the terminal's colours.
+    term.draw(|f| app.render_for_terminal(f)).unwrap();
+    let frame = most_allocations(5, || {
+        term.draw(|f| app.render_for_terminal(f)).unwrap();
+    });
+    over.extend(within_budget(
+        "a frame of the welcome page",
+        frame,
+        budget::FRAME_WELCOME,
+    ));
+
+    app.editor.open_pinned(&file).unwrap();
+    // Wait for the background outline parse of the 2,000-line file to land
+    // before sampling steady-state frames: otherwise fast machines measure
+    // before the symbol breadcrumb appears while slower/CI runners measure
+    // after it lands, shifting the count by 5 allocations.
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "opened file's background outline to land",
+        || {
+            tick_background(&mut app);
+            app.outline.path() == Some(file.as_path())
+                && !app.outline.symbols().is_empty()
+                && app.outline_parse.is_none()
+        },
+    );
+    // Keep the status line independent of whether a local language server
+    // (such as rust-analyzer) happens to be installed on the test machine.
+    app.status = String::from("Ready");
+    for _ in 0..10 {
+        tick_background(&mut app);
+        term.draw(|f| app.render_for_terminal(f)).unwrap();
+    }
+    let pass = fewest_allocations(30, || {
+        tick_background(&mut app);
+    });
+    over.extend(within_budget(
+        "an idle pass with a file open",
+        pass,
+        budget::IDLE_PASS_WITH_FILE,
+    ));
+    let frame = most_allocations(5, || {
+        term.draw(|f| app.render_for_terminal(f)).unwrap();
+    });
+    over.extend(within_budget(
+        "a frame with a file open",
+        frame,
+        budget::FRAME_WITH_FILE,
+    ));
+    assert!(over.is_empty(), "{}", over.join("\n"));
+}
+
 /// OUTPUT follows its channel while it is on screen (#2861): a line written
 /// there asks the next pass for a redraw, and that frame shows it. The view
 /// used to refresh only when focus moved, so a log being written stood still
@@ -343,5 +557,187 @@ fn a_line_written_to_the_shown_output_channel_redraws_with_it() {
     assert!(
         screen(&mut term, &mut app).contains("the second line"),
         "the redrawn OUTPUT shows the line"
+    );
+}
+
+#[test]
+fn synchronous_diagnostic_hover_marks_background_pass_changed() {
+    use crate::lsp::manager::{Diagnostic, DiagnosticSeverity};
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("punct.rs");
+    std::fs::write(&file, "let x = ();\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.path = Some(file.clone());
+    app.editor.lines = vec![String::from("let x = ();")];
+    app.editor.last_inner = ratatui::layout::Rect::new(0, 0, 80, 25);
+    app.editor.last_gutter_width = 2;
+    app.focus_pane(Pane::Editor);
+    let_startup_land(&mut app);
+
+    // Attach a diagnostic over punctuation `()` (chars 8..10) so hover_at
+    // opens the popup synchronously without sending an LSP request.
+    app.editor.apply_diagnostics(
+        file,
+        vec![Diagnostic {
+            start_line: 0,
+            start_char: 8,
+            end_line: 0,
+            end_char: 10,
+            severity: DiagnosticSeverity::Error,
+            message: String::from("unexpected unit"),
+            tags: Default::default(),
+            code: None,
+            origin: None,
+        }],
+    );
+    // text_x = last_gutter_width(2) + 1 = 3, so screen col 11 is char 8 (`(`).
+    let past = std::time::Instant::now() - HOVER_DELAY * 2;
+    app.hover.dwell.on_move(past, 11, 0);
+
+    let pass = tick_background(&mut app);
+    assert!(
+        pass.changed,
+        "synchronous diagnostic hover must request a redraw even without software blink"
+    );
+    let popup = app.hover.popup.as_ref().expect("hover popup opened");
+    assert!(
+        popup.lines.iter().any(|l| l.contains("unexpected unit")),
+        "unexpected hover lines: {:?}",
+        popup.lines
+    );
+}
+
+#[test]
+fn live_clock_phase_advances_only_for_active_codeql_or_recording() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert_eq!(app.live_clock_phase(), 0, "idle app has zero clock phase");
+
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let t0 = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    app.codeql_jobs.run = Some((rx, t0));
+    let p1 = app.live_clock_phase();
+    assert_ne!(p1, 0);
+
+    let (_tx2, rx2) = std::sync::mpsc::channel();
+    let t1 = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    app.codeql_jobs.run = Some((rx2, t1));
+    let p2 = app.live_clock_phase();
+    assert_ne!(p2, p1, "elapsed CodeQL seconds must advance clock phase");
+
+    app.codeql_jobs.run = None;
+    assert_eq!(app.live_clock_phase(), 0);
+
+    // Auto-approval countdown ticks every second and returns to 0 when cleared.
+    app.auto_approve = Some((
+        String::from("claude"),
+        std::time::Instant::now() + std::time::Duration::from_secs(120),
+    ));
+    let a1 = app.live_clock_phase();
+    assert_ne!(a1, 0);
+    app.auto_approve = Some((
+        String::from("claude"),
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    ));
+    let a2 = app.live_clock_phase();
+    assert_ne!(a2, a1, "auto-approval countdown must advance clock phase");
+    app.auto_approve = None;
+    assert_eq!(app.live_clock_phase(), 0);
+
+    // Unanswered approval check flips once when crossing CHECK_PATIENCE.
+    let now = std::time::Instant::now();
+    app.approval_check = Some(crate::agent_approval::ProposalCheck {
+        arrived: now,
+        started: now,
+        path: tmp.path().join("a.rs"),
+        opened: true,
+        by_server: Default::default(),
+    });
+    let w1 = app.live_clock_phase();
+    assert_ne!(w1, 0);
+    app.approval_check.as_mut().unwrap().started =
+        now - crate::agent_approval::CHECK_PATIENCE - std::time::Duration::from_secs(1);
+    assert_eq!(
+        app.live_clock_phase(),
+        0,
+        "crossing CHECK_PATIENCE must flip phase once and then stay idle"
+    );
+    app.approval_check = None;
+
+    // Active remote connect dialog ticks while non-terminal, stops when failed.
+    let mut dlg = crate::widgets::connect_dialog::ConnectDialog::new(String::from("box"));
+    dlg.phase = crate::widgets::connect_dialog::DialogPhase::Installing;
+    app.connect_dialog = Some(dlg);
+    assert_ne!(app.live_clock_phase(), 0);
+    app.connect_dialog.as_mut().unwrap().phase =
+        crate::widgets::connect_dialog::DialogPhase::Failed;
+    assert_eq!(app.live_clock_phase(), 0);
+    app.connect_dialog = None;
+
+    // Visible terminal pane with OSC 9;4 indeterminate progress (state 3)
+    // ticks; hiding the terminal stops wakeups.
+    app.terminals[0].set_progress_for_test(Some((3, 0)));
+    app.show_terminal = true;
+    app.bottom_panel_tab = BottomPanelTab::Terminal;
+    assert_ne!(app.live_clock_phase(), 0);
+    app.show_terminal = false;
+    assert_eq!(app.live_clock_phase(), 0);
+    app.terminals[0].set_progress_for_test(None);
+
+    // Active SSH workspace offer flips once when crossing SSH_OFFER_TTL.
+    app.ssh_offer = Some(SshOffer {
+        pane: app.terminals[0].uid(),
+        host: String::from("devbox"),
+        since: now,
+        cwd_at_offer: None,
+    });
+    assert_ne!(app.live_clock_phase(), 0);
+    app.ssh_offer.as_mut().unwrap().since = now - SSH_OFFER_TTL - std::time::Duration::from_secs(1);
+    assert_eq!(
+        app.live_clock_phase(),
+        0,
+        "crossing SSH_OFFER_TTL must flip phase once so render expires the offer"
+    );
+    app.ssh_offer = None;
+
+    // Visible F8 performance HUD advances phase on each 1-second sample and
+    // returns to 0 when hidden.
+    app.perf.toggle();
+    let h1 = app.live_clock_phase();
+    assert_ne!(h1, 0);
+    app.perf.record_window(1, 0, 25, 100, 40_000);
+    let h2 = app.live_clock_phase();
+    assert_ne!(h2, h1, "perf HUD sample must advance live_clock_phase");
+    app.perf.toggle();
+    assert_eq!(app.live_clock_phase(), 0);
+}
+
+#[test]
+fn failed_sarif_download_marks_background_pass_changed() {
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let_startup_land(&mut app);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(SarifDownload {
+        uri: String::from("https://example.invalid/src/lib.rs"),
+        line: 1,
+        col: 1,
+        body: Err(String::from("connection refused")),
+    })
+    .unwrap();
+    app.sarif_download = Some(rx);
+
+    let pass = tick_background(&mut app);
+    assert!(
+        pass.changed,
+        "failed SARIF download must request a redraw so the status error paints"
+    );
+    assert!(
+        app.status.contains("Could not download"),
+        "unexpected status: {}",
+        app.status
     );
 }

@@ -134,6 +134,37 @@ fn changing_workspace_root_resets_the_testing_panel() {
     );
 }
 
+/// #2900: Rerun Last Run after a workspace switch reruns nothing of the
+/// workspace before. The last run's names belong to the old project
+/// (#1535), and the "Running …" status of a run the switch abandons waits
+/// for an end that never comes (#856), as when Testing follows a newly
+/// focused package. Each project has a runner at its root, so the rerun's
+/// own follow lands on the new root and rebinds nothing.
+#[test]
+fn rerun_last_run_after_a_workspace_switch_runs_nothing_of_the_old_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (a, b) = (root.join("a"), root.join("b"));
+    for dir in [&a, &b] {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("jest.config.js"), "export default {};\n").unwrap();
+        std::fs::write(dir.join("src/a.test.ts"), "test('a', () => {});\n").unwrap();
+    }
+    let mut app = App::new(a.clone()).unwrap();
+    app.last_test_run = Some(LastTestRun::One(String::from("adds")));
+    app.await_test_run_outcome(String::from("adds"));
+    assert!(app.test_run_status.is_some());
+
+    app.change_workspace_root(b.clone());
+    assert_eq!(app.active_test_root, b);
+    assert_eq!(app.last_test_run, None, "the old project's last run");
+    assert!(app.test_run_status.is_none(), "the abandoned run's status");
+
+    app.rerun_last_test_run();
+    assert_eq!(app.active_test_root, b);
+    assert_eq!(app.status, "Rerun Last Run: no test has run yet");
+}
+
 /// #843 on the path the issue took: on desktop Linux, `Ctrl`+`K` `B` with the
 /// caret in the editor opens Testing and leaves the line alone. Before the
 /// fix `Ctrl`+`K` killed the rest of the line and `b` was typed in its place.
@@ -227,7 +258,7 @@ fn a_test_binary_that_finishes_after_a_workspace_change_is_discarded() {
         "the drain consumed the result"
     );
     assert!(
-        app.debug_sessions.is_empty(),
+        app.debug.sessions.is_empty(),
         "no debugger may launch for a foreign workspace's binary"
     );
     assert!(
@@ -1908,4 +1939,97 @@ fn testing_view_follows_the_theme_and_shows_focus() {
             );
         }
     }
+}
+
+/// #1073: when a watched test turns red while an unrelated test earlier in the
+/// tree is already red, the watch notice and Go to First Failure must name the
+/// watched failure that just ran rather than the stale failure.
+#[test]
+fn watch_mode_newly_red_names_watched_failure_over_stale_tree_failure() {
+    use crate::testing::model::{TestCase, TestStatus};
+    use crate::testing::watch::WatchScope;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // Initial full run: `a_stale` fails, `z_watched` passes.
+    app.testing.apply_case(TestCase {
+        name: String::from("tests/test_pricing.py::test_a_stale"),
+        status: TestStatus::Failed,
+    });
+    app.testing.apply_case(TestCase {
+        name: String::from("tests/test_pricing.py::test_z_watched"),
+        status: TestStatus::Passed,
+    });
+    app.testing.on_finished(Some(false));
+    app.testing.take_finished();
+
+    // Watch `test_z_watched`, trigger its rerun, and let it fail.
+    let watched = String::from("tests/test_pricing.py::test_z_watched");
+    app.testing.watch.toggle(WatchScope::Test(watched.clone()));
+    let now = std::time::Instant::now();
+    app.testing
+        .watch
+        .on_saved(&tmp.path().join("x.py"), tmp.path(), now);
+    assert_eq!(
+        app.testing
+            .watch
+            .take_due(now + crate::testing::watch::DEBOUNCE, false),
+        Some(WatchScope::Test(watched.clone()))
+    );
+    app.testing.start_single(&watched);
+    app.testing.apply_case(TestCase {
+        name: watched.clone(),
+        status: TestStatus::Failed,
+    });
+    app.testing.on_finished(Some(false));
+
+    assert!(app.tick_test_watch());
+    assert_eq!(
+        app.status,
+        format!("Watched tests failed: {watched} (Testing: Go to First Failure)")
+    );
+    assert_eq!(app.testing.first_failed(), Some(watched.clone()));
+
+    // Once the watched test passes again, Go to First Failure falls back to
+    // the remaining red test in the tree.
+    let now_pass = std::time::Instant::now();
+    app.testing
+        .watch
+        .on_saved(&tmp.path().join("x.py"), tmp.path(), now_pass);
+    app.testing
+        .watch
+        .take_due(now_pass + crate::testing::watch::DEBOUNCE, false);
+    app.testing.start_single(&watched);
+    app.testing.apply_case(TestCase {
+        name: watched.clone(),
+        status: TestStatus::Passed,
+    });
+    app.testing.on_finished(Some(true));
+    app.tick_test_watch();
+    assert_eq!(
+        app.testing.first_failed(),
+        Some(String::from("tests/test_pricing.py::test_a_stale"))
+    );
+
+    // If a watched single-test rerun fails without producing a case result
+    // (e.g. syntax/import error), it must NOT blame the unrelated stale test.
+    let now2 = std::time::Instant::now();
+    app.testing
+        .watch
+        .on_saved(&tmp.path().join("x.py"), tmp.path(), now2);
+    app.testing
+        .watch
+        .take_due(now2 + crate::testing::watch::DEBOUNCE, false);
+    app.testing.start_single(&watched);
+    app.testing.on_finished(Some(false));
+    assert!(app.tick_test_watch());
+    // Mirror the production tick (`tick_debugger_and_tests`), which consumes
+    // the one-shot `failed_run` notification latch right after `tick_test_watch`.
+    assert!(app.testing.take_failed_run());
+    assert_eq!(app.status, "Watched tests failed");
+    assert_eq!(
+        app.testing.first_failed(),
+        None,
+        "Go to First Failure must not open an unrelated stale failure when the watched run failed without case results"
+    );
 }
