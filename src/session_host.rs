@@ -88,8 +88,6 @@ use outbox::CLIENT_QUEUE_LIMIT;
 pub(crate) use outbox::shutdown_now;
 #[cfg(unix)]
 pub(crate) use outbox::spawn_writer;
-#[cfg(unix)]
-use outbox::*;
 #[cfg(any(unix, test))]
 pub use protocol::Control;
 #[cfg(any(unix, test))]
@@ -112,8 +110,6 @@ pub use roster::session_version;
 pub use roster::sole_detach_target;
 pub use roster::stale_client_notice;
 pub use roster::stale_client_notice_on_change;
-#[cfg(unix)]
-use roster::*;
 #[cfg(unix)]
 pub use server::serve_with_options;
 #[cfg(all(unix, test))]

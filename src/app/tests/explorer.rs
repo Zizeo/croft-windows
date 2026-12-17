@@ -3073,7 +3073,7 @@ fn f2_and_direct_rename_refuse_primary_and_secondary_workspace_roots() {
 
     // Secondary root row selected -> F2 also refuses cleanly.
     // (`add_workspace_folder` canonicalizes the added root, e.g. `/var` -> `/private/var` on macOS.)
-    let b_canon = b.canonicalize().unwrap();
+    let b_canon = crate::platform::fs::canonicalize(&b).unwrap();
     let b_idx = app
         .tree
         .nodes
