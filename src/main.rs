@@ -155,7 +155,6 @@ mod svg;
 mod symbol_range;
 mod tasks;
 mod terminal_session;
-mod termux;
 #[cfg(test)]
 mod test_budget;
 #[cfg(test)]

@@ -246,14 +246,5 @@ impl FileTree {
     }
 }
 
-/// Freedesktop.org home-trash implementation for android, where the `trash`
-/// crate has no backend (its freedesktop backend is gated out with
-/// `not(target_os = "android")`). Moving an entry into
-/// `$XDG_DATA_HOME/Trash/files/<name>` plus an `info/<name>.trashinfo` record
-/// preserves the same recoverable semantics croft has on macOS/Linux instead
-/// of permanently unlinking the file. See the freedesktop Trash spec v1.0.
-#[cfg(target_os = "android")]
-mod android_trash;
-
 #[cfg(test)]
 mod tests;

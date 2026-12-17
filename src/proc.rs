@@ -22,8 +22,6 @@ mod bounded;
 pub(crate) mod find;
 pub mod info;
 #[cfg(test)]
-pub(crate) mod record;
-#[cfg(test)]
 mod starts;
 mod ui_turn;
 

@@ -23,42 +23,13 @@ pub fn delete_target_for(node: Option<&Node>, root: &Path) -> Option<PathBuf> {
 
 /// Move `path` to the OS trash (recoverable) rather than unlinking it.
 pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
-    #[cfg(not(target_os = "android"))]
-    {
-        trash::delete(path).map_err(|e| std::io::Error::other(format!("{e}")))
-    }
-    #[cfg(target_os = "android")]
-    {
-        android_trash::trash_one(path)
-    }
+    trash::delete(path).map_err(|e| std::io::Error::other(format!("{e}")))
 }
 
-/// Bulk-trash a batch of paths in a single OS call. On macOS this routes
-/// through Finder via one AppleScript so the system trash sound plays once
-/// for the whole batch instead of once per file. On Linux/Windows the
-/// underlying `trash::delete_all` already groups the request. Android has no
-/// OS trash, so each entry is moved into the freedesktop home trash directly.
+/// Bulk-trash a batch of paths in a single OS call.
 pub fn move_to_trash_bulk(paths: &[PathBuf]) -> std::io::Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
-    {
-        use trash::macos::{DeleteMethod, TrashContextExtMacos};
-        let mut ctx = trash::TrashContext::default();
-        ctx.set_delete_method(DeleteMethod::Finder);
-        ctx.delete_all(paths)
-            .map_err(|e| std::io::Error::other(format!("{e}")))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "android")))]
-    {
-        trash::delete_all(paths).map_err(|e| std::io::Error::other(format!("{e}")))
-    }
-    #[cfg(target_os = "android")]
-    {
-        for p in paths {
-            android_trash::trash_one(p)?;
-        }
-        Ok(())
-    }
+    trash::delete_all(paths).map_err(|e| std::io::Error::other(format!("{e}")))
 }

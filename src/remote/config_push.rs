@@ -412,36 +412,3 @@ pub(super) fn ship_local_file_to_remote(
     }
     Ok(())
 }
-
-#[cfg(all(test, unix))]
-mod scratch_tests {
-    use super::*;
-
-    /// #2794: a name someone else took first, here a symlink to a file of the
-    /// user's, is refused and its target left as it was; a fresh name is
-    /// written, readable by the user only.
-    #[test]
-    fn a_scratch_file_never_follows_a_planted_symlink() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let victim = dir.path().join("victim");
-        std::fs::write(&victim, "keep").unwrap();
-        let planted = dir.path().join("croft-sync-planted");
-        std::os::unix::fs::symlink(&victim, &planted).unwrap();
-        let refused = write_new(&planted, b"remote config").unwrap_err();
-        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
-
-        let fresh = dir.path().join("croft-sync-fresh");
-        write_new(&fresh, b"remote config").unwrap();
-        assert_eq!(std::fs::read(&fresh).unwrap(), b"remote config");
-        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-
-        let a = scratch_file("croft.toml", b"x").unwrap();
-        let b = scratch_file("croft.toml", b"y").unwrap();
-        assert_ne!(a, b, "each diff gets a name of its own");
-        let _ = std::fs::remove_file(a);
-        let _ = std::fs::remove_file(b);
-    }
-}

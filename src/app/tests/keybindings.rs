@@ -1455,35 +1455,6 @@ fn every_cmd_chord_is_ctrl_off_macos_unless_linux_md_lists_it() {
             row.doc
         );
     }
-
-    // LINUX.md's table has exactly these rows, and each palette command its
-    // right-hand column names exists.
-    let doc = include_str!("../../../docs/LINUX.md");
-    let table = doc
-        .split("| Chord | Why not `Ctrl` | Without `Super` |")
-        .nth(1)
-        .expect("LINUX.md still has the no-Ctrl table");
-    let cells: Vec<Vec<&str>> = table
-        .lines()
-        .skip(2)
-        .take_while(|l| l.starts_with('|'))
-        .map(|l| l.trim_matches('|').split(" | ").map(str::trim).collect())
-        .collect();
-    let documented: BTreeSet<&str> = cells.iter().map(|c| c[0]).collect();
-    let expected: BTreeSet<&str> = rows.iter().map(|r| r.doc).collect();
-    assert_eq!(documented, expected, "LINUX.md's no-Ctrl table");
-    let titles: BTreeSet<&str> = crate::widgets::command_palette::ALL_COMMANDS
-        .iter()
-        .map(|c| c.title())
-        .collect();
-    for route in cells.iter().map(|c| c[2]) {
-        for quoted in route.split('"').skip(1).step_by(2) {
-            assert!(
-                titles.contains(quoted),
-                "LINUX.md names the palette command {quoted:?}, which does not exist"
-            );
-        }
-    }
 }
 
 /// The set of `is_*_key` predicates in the app key router IS the list of

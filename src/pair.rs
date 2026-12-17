@@ -134,6 +134,3 @@ pub(crate) struct PairState {
     /// this instead of resending history).
     last_seen: std::collections::HashMap<String, String>,
 }
-
-#[cfg(all(test, unix))]
-mod tests;

@@ -10,8 +10,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 mod agents;
 mod codeql;
-#[cfg(unix)]
-mod collab;
 mod debug;
 mod diff_merge;
 mod editing;
@@ -19,12 +17,8 @@ mod editor_view;
 mod explorer;
 mod extensions;
 mod files;
-#[cfg(target_os = "linux")]
-mod golden;
 mod hot_exit;
 mod input;
-#[cfg(target_os = "linux")]
-mod key_ledger;
 mod keybindings;
 mod keyboard_routes;
 mod layout;
@@ -38,8 +32,6 @@ mod popups;
 mod problems;
 mod remote;
 mod review;
-#[cfg(target_os = "linux")]
-mod right_click;
 mod sarif;
 mod scm;
 mod search;

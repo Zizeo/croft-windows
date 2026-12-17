@@ -164,9 +164,10 @@ fn module_name(item: &str) -> Option<&str> {
 /// (`proc::command`, `proc::Bounded`, the git, gh and ssh builders).
 #[test]
 fn direct_program_starts_only_fall() {
-    // Upstream v0.2.208 has 113; Windows-native platform helpers (`src/platform/os.rs`,
-    // registry/winget/PowerShell/git-fallback callers) add +3.
-    const MOST: usize = 116;
+    // Windows-native platform helpers (`src/platform/os.rs`,
+    // registry/winget/PowerShell/git-fallback callers) adjusted against v0.2.258
+    // after removing standalone Unix/Android modules.
+    const MOST: usize = 112;
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let sites = direct_starts(&src);
     assert!(

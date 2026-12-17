@@ -5367,11 +5367,6 @@ pub fn run(
     // (see `startup_gate`), so the UI thread has the CPU to itself.
     crate::startup_gate::arm();
     crate::startup_gate::spawn_after_first_frame(crate::agents::prewarm_builtin);
-    // Termux ships no font with codicon glyphs, so the activity-bar glyph
-    // fallback renders blank cells out of the box. Install the Meslo Nerd
-    // Font Mono into ~/.termux/font.ttf in the background (no-op on every
-    // other host, and when the user already has a font.ttf).
-    crate::termux::ensure_codicon_font_in_background();
     // Build the tree-sitter highlight configurations on a background thread so
     // the first file open paints its syntax (keywords, strings, comments)
     // instantly without the per-tab query-compilation snap. That compile is

@@ -47,7 +47,10 @@ jobs:
     # The caller's job carries the readable name; this one only has to show up
     # in the log list as the step that built the page.
     name: collect and render
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     # A download of a few logs and one page of text; the cap is there so a hung
     # API call cannot hold the run open behind a failure.
     timeout-minutes: 10
@@ -127,7 +130,8 @@ jobs:
         # truncated page that reads like a short one.
         run: |
           set -euo pipefail
-          python3 scripts/ci_failure_report.py ci-jobs.json ci-logs --run ci-run.json \
+          py=$(command -v python || command -v python3)
+          "$py" scripts/ci_failure_report.py ci-jobs.json ci-logs --run ci-run.json \
             | tee ci-failure-report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Attach the report and the full logs
         # Even when the render above failed: the jobs API dump and the raw logs
